@@ -58,40 +58,80 @@ func TestEngine(t *testing.T) {
 	setOpt := uci.CmdSetOption{Name: "UCI_Elo", Value: "1500"}
 	setPos := uci.CmdPosition{Position: chess.StartingPosition()}
 	setGo := uci.CmdGo{MoveTime: time.Second / 10}
-	if err := eng.Run(uci.CmdUCI, uci.CmdIsReady, setOpt, uci.CmdUCINewGame, setPos, setGo); err != nil {
-		t.Fatal(err)
-	}
-	if eng.SearchResults().BestMove.S2() != chess.E4 {
-		t.Fatal("expected a different move")
-	}
-	pos := &chess.Position{}
-	pos.UnmarshalText([]byte("r4r2/1b2bppk/ppq1p3/2pp3n/5P2/1P2P3/PBPPQ1PP/R4RK1 w - - 0 2"))
-	setPos.Position = pos
-	if err := eng.Run(uci.CmdUCINewGame, setPos, setGo); err != nil {
-		t.Fatal(err)
-	}
-	if eng.SearchResults().BestMove.S2() != chess.H5 {
-		t.Fatal("expected a different move")
-	}
-}
-
-func TestStop(t *testing.T) {
-	eng, err := uci.New(StockfishPath)
+	// A timed search can prefer different openings on different machines.
+	opening, err := (chess.UCINotation{}).Decode(setPos.Position, "e2e4")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
-	go func() {
-		if err := eng.Run(uci.CmdUCI, uci.CmdIsReady, uci.CmdUCINewGame, uci.CmdGo{Infinite: true}); err != nil {
-			panic(err)
+	setGo.SearchMoves = []*chess.Move{opening}
+	if err := eng.Run(uci.CmdUCI, setOpt, uci.CmdUCINewGame, uci.CmdIsReady, setPos, setGo); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.SearchResults().BestMove; got == nil || got.String() != "e2e4" {
+		t.Fatalf("expected the requested move e2e4, got %v", got)
+	}
+	pos := &chess.Position{}
+	if err := pos.UnmarshalText([]byte("r4r2/1b2bppk/ppq1p3/2pp3n/5P2/1P2P3/PBPPQ1PP/R4RK1 w - - 0 2")); err != nil {
+		t.Fatal(err)
+	}
+	setPos.Position = pos
+	if err := eng.Run(uci.CmdUCINewGame, uci.CmdIsReady, setPos, uci.CmdGo{Depth: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.SearchResults().BestMove; got == nil || got.String() != "e2h5" {
+		t.Fatalf("expected e2h5, got %v", got)
+	}
+}
+
+// Observe real search progress before sending stop, regardless of startup time.
+type searchProgress chan struct{}
+
+func (progress searchProgress) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("info depth ")) {
+		select {
+		case progress <- struct{}{}:
+		default:
 		}
+	}
+	return len(p), nil
+}
+
+func TestStop(t *testing.T) {
+	progress := make(searchProgress, 1)
+	eng, err := uci.New(StockfishPath, uci.Debug, uci.Logger(log.New(progress, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Run(uci.CmdUCI, uci.CmdUCINewGame, uci.CmdIsReady, uci.CmdPosition{}); err != nil {
+		eng.Close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- eng.Run(uci.CmdGo{Infinite: true})
 	}()
-	time.Sleep(time.Second)
+	select {
+	case <-progress:
+	case err := <-done:
+		eng.Close()
+		t.Fatalf("infinite search ended before stop: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Error("no search progress before stop")
+	}
 	if err := eng.Run(uci.CmdStop); err != nil {
 		t.Fatal(err)
 	}
-	if eng.SearchResults().BestMove.S2() != chess.D4 {
-		t.Fatal("expected a different move")
+	select {
+	case err := <-done:
+		defer eng.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("search did not finish after stop")
+	}
+	if err := chess.NewGame().Move(eng.SearchResults().BestMove); err != nil {
+		t.Fatalf("expected a legal move after stop: %v", err)
 	}
 }
 
