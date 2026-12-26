@@ -14,23 +14,25 @@ const (
 	EnPassant
 	// Check indicates that the move puts the opposing player in check.
 	Check
-	// inCheck indicates that the move puts the moving player in check and
-	// is therefore invalid.
-	inCheck
 )
 
 // A Move is the movement of a piece from one square to another.
 type Move struct {
 	s1    Square
 	s2    Square
-	promo PieceType
-	tags  MoveTag
+	flags uint8
 }
+
+// The five move tags occupy the low bits, leaving three for the promotion.
+const promoShift = 5
+const tagMask = 1<<promoShift - 1
+
+func promotionBits(pt PieceType) uint8 { return uint8(pt) << promoShift }
 
 // String returns a string useful for debugging.  String doesn't return
 // algebraic notation.
 func (m *Move) String() string {
-	return m.s1.String() + m.s2.String() + m.promo.String()
+	return m.s1.String() + m.s2.String() + m.Promo().String()
 }
 
 // S1 returns the origin square of the move.
@@ -45,26 +47,27 @@ func (m *Move) S2() Square {
 
 // Promo returns promotion piece type of the move.
 func (m *Move) Promo() PieceType {
-	return m.promo
+	return PieceType(m.flags >> promoShift)
 }
 
 // HasTag returns true if the move contains the MoveTag given.
 func (m *Move) HasTag(tag MoveTag) bool {
-	return (tag & m.tags) > 0
+	return (tag & MoveTag(m.flags&tagMask)) > 0
 }
 
 func (m *Move) addTag(tag MoveTag) {
-	m.tags = m.tags | tag
+	m.flags |= uint8(tag) & tagMask
 }
 
-type moveSlice []*Move
+type moveSlice []Move
 
 func (a moveSlice) find(m *Move) *Move {
 	if m == nil {
 		return nil
 	}
-	for _, move := range a {
-		if move.String() == m.String() {
+	for i := range a {
+		move := &a[i]
+		if move.s1 == m.s1 && move.s2 == m.s2 && move.Promo() == m.Promo() {
 			return move
 		}
 	}

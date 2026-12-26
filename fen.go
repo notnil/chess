@@ -6,17 +6,30 @@ import (
 	"strings"
 )
 
+// splitFEN fills fixed-size fields without allocating a slice of substrings.
+func splitFEN(s string, sep byte, fields []string) bool {
+	for i := 0; i < len(fields)-1; i++ {
+		n := strings.IndexByte(s, sep)
+		if n < 0 {
+			return false
+		}
+		fields[i], s = s[:n], s[n+1:]
+	}
+	fields[len(fields)-1] = s
+	return strings.IndexByte(s, sep) < 0
+}
+
 // Decodes FEN notation into a GameState.  An error is returned
 // if there is a parsing error.  FEN notation format:
 // rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1
 func decodeFEN(fen string) (*Position, error) {
 	fen = strings.TrimSpace(fen)
-	parts := strings.Split(fen, " ")
-	if len(parts) != 6 {
+	var parts [6]string
+	if !splitFEN(fen, ' ', parts[:]) {
 		return nil, fmt.Errorf("chess: fen invalid notation %s must have 6 sections", fen)
 	}
-	b, err := fenBoard(parts[0])
-	if err != nil {
+	child := new(positionWithBoard)
+	if err := parseFENBoard(&child.board, parts[0]); err != nil {
 		return nil, err
 	}
 	turn, ok := fenTurnMap[parts[1]]
@@ -39,71 +52,72 @@ func decodeFEN(fen string) (*Position, error) {
 	if err != nil || moveCount < 1 {
 		return nil, fmt.Errorf("chess: fen invalid move count %s", parts[5])
 	}
-	return &Position{
-		board:           b,
+	pos := &child.position
+	*pos = Position{
+		board:           &child.board,
 		turn:            turn,
-		castleRights:    rights,
+		rights:          rights.bits(),
 		enPassantSquare: sq,
-		halfMoveClock:   halfMoveClock,
-		moveCount:       moveCount,
-	}, nil
+		halfMoves:       uint16(halfMoveClock),
+		fullMoves:       uint16(moveCount),
+	}
+	if castleRightsByBits[pos.rights] != rights || halfMoveClock > 65535 || moveCount > 65535 {
+		pos.extra = &extendedFEN{halfMoveClock, moveCount, rights}
+	}
+	return pos, nil
 }
 
-// generates board from fen format: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR
-func fenBoard(boardStr string) (*Board, error) {
-	rankStrs := strings.Split(boardStr, "/")
-	if len(rankStrs) != 8 {
-		return nil, fmt.Errorf("chess: fen invalid board %s", boardStr)
+// parseFENBoard populates a fresh board from the first FEN field.
+func parseFENBoard(b *Board, boardStr string) error {
+	var rankStrs [8]string
+	if !splitFEN(boardStr, '/', rankStrs[:]) {
+		return fmt.Errorf("chess: fen invalid board %s", boardStr)
 	}
-	m := map[Square]Piece{}
-	for i, rankStr := range rankStrs {
-		rank := Rank(7 - i)
-		fileMap, err := fenFormRank(rankStr)
-		if err != nil {
-			return nil, err
-		}
-		for file, piece := range fileMap {
-			m[NewSquare(file, rank)] = piece
-		}
-	}
-	return NewBoard(m), nil
-}
 
-func fenFormRank(rankStr string) (map[File]Piece, error) {
-	count := 0
-	m := map[File]Piece{}
-	err := fmt.Errorf("chess: fen invalid rank %s", rankStr)
-	for _, r := range rankStr {
-		c := fmt.Sprintf("%c", r)
-		piece := fenPieceMap[c]
-		if piece == NoPiece {
-			skip, err := strconv.Atoi(c)
-			if err != nil {
-				return nil, err
+	for i, row := range rankStrs {
+		file := 0
+		for _, c := range row {
+			if c >= '0' && c <= '9' {
+				file += int(c - '0')
+				continue
 			}
-			count += skip
-			continue
+			if c > 127 || fenPiece[c] == NoPiece {
+				return &strconv.NumError{Func: "Atoi", Num: string(c), Err: strconv.ErrSyntax}
+			}
+			if file >= 8 {
+				return fmt.Errorf("chess: fen invalid rank %s", row)
+			}
+			b.place(fenPiece[c], bbForSquare(NewSquare(File(file), Rank(7-i))))
+			file++
 		}
-		m[File(count)] = piece
-		count++
+		if file != 8 {
+			return fmt.Errorf("chess: fen invalid rank %s", row)
+		}
 	}
-	if count != 8 {
-		return nil, err
-	}
-	return m, nil
+	b.refresh()
+	return nil
 }
+
+const fenPieces = " KQRBNPkqrbnp"
+
+var fenPiece = func() [128]Piece {
+	var pieces [128]Piece
+	for p := WhiteKing; p <= BlackPawn; p++ {
+		pieces[fenPieces[p]] = p
+	}
+	return pieces
+}()
 
 func formCastleRights(castleStr string) (CastleRights, error) {
-	// check for duplicates aka. KKkq right now is valid
+	// Reject duplicate rights.
 	for _, s := range []string{"K", "Q", "k", "q", "-"} {
 		if strings.Count(castleStr, s) > 1 {
 			return "-", fmt.Errorf("chess: fen invalid castle rights %s", castleStr)
 		}
 	}
 	for _, r := range castleStr {
-		c := fmt.Sprintf("%c", r)
-		switch c {
-		case "K", "Q", "k", "q", "-":
+		switch r {
+		case 'K', 'Q', 'k', 'q', '-':
 		default:
 			return "-", fmt.Errorf("chess: fen invalid castle rights %s", castleStr)
 		}
@@ -115,29 +129,14 @@ func formEnPassant(enPassant string) (Square, error) {
 	if enPassant == "-" {
 		return NoSquare, nil
 	}
-	sq := strToSquareMap[enPassant]
-	if sq == NoSquare || !(sq.Rank() == Rank3 || sq.Rank() == Rank6) {
+	sq, ok := parseSquare(enPassant)
+	if !ok || !(sq.Rank() == Rank3 || sq.Rank() == Rank6) {
 		return NoSquare, fmt.Errorf("chess: fen invalid En Passant square %s", enPassant)
 	}
 	return sq, nil
 }
 
 var (
-	fenPieceMap = map[string]Piece{
-		"K": WhiteKing,
-		"Q": WhiteQueen,
-		"R": WhiteRook,
-		"B": WhiteBishop,
-		"N": WhiteKnight,
-		"P": WhitePawn,
-		"k": BlackKing,
-		"q": BlackQueen,
-		"r": BlackRook,
-		"b": BlackBishop,
-		"n": BlackKnight,
-		"p": BlackPawn,
-	}
-
 	fenTurnMap = map[string]Color{
 		"w": White,
 		"b": Black,

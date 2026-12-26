@@ -3,6 +3,7 @@ package chess
 import (
 	"io/ioutil"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -231,6 +232,26 @@ func TestGamesFromPGN(t *testing.T) {
 		}
 		if len(games) != 1 {
 			t.Fatalf("expected to get 1 game from pgn, got %d", len(games))
+		}
+	}
+}
+
+func TestPGNTokenizersAgree(t *testing.T) {
+	for _, text := range []string{
+		"1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0",
+		"1. e2e4 e7e5\n2. Ng1f3 Nb8c6 *",
+		"1. O-O O-O-O 2. Qxf7+ Kd8 3. Qe8# 1/2-1/2",
+		"1.e4 e5 2.Nf3 Nc6 0-1",
+		"1. e4! {test} (1. d4 d5) e5 *",
+		"1. bxa8=N+ Kg7",
+	} {
+		want, result, err := parseMoveText(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, outcome, err := moveListWithComments(text)
+		if err != nil || outcome != result || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: got %v %s (%v), want %v %s", text, got, outcome, err, want, result)
 		}
 	}
 }

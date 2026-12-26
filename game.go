@@ -157,7 +157,7 @@ func NewGame(options ...func(*Game)) *Game {
 // Move updates the game with the given move.  An error is returned
 // if the move is invalid or the game has already been completed.
 func (g *Game) Move(m *Move) error {
-	valid := moveSlice(g.ValidMoves()).find(m)
+	valid := moveSlice(g.pos.moves()).find(m)
 	if valid == nil {
 		return fmt.Errorf("chess: invalid move %s", m)
 	}
@@ -259,8 +259,8 @@ func (g *Game) Draw(method Method) error {
 			return errors.New("chess: draw by ThreefoldRepetition requires at least three repetitions of the current board state")
 		}
 	case FiftyMoveRule:
-		if g.pos.halfMoveClock < 100 {
-			return fmt.Errorf("chess: draw by FiftyMoveRule requires the half move clock to be at 100 or greater but is %d", g.pos.halfMoveClock)
+		if g.pos.HalfMoveClock() < 100 {
+			return fmt.Errorf("chess: draw by FiftyMoveRule requires the half move clock to be at 100 or greater but is %d", g.pos.HalfMoveClock())
 		}
 	case DrawOffer:
 	default:
@@ -291,7 +291,7 @@ func (g *Game) EligibleDraws() []Method {
 	if g.numOfRepetitions() >= 3 {
 		draws = append(draws, ThreefoldRepetition)
 	}
-	if g.pos.halfMoveClock >= 100 {
+	if g.pos.HalfMoveClock() >= 100 {
 		draws = append(draws, FiftyMoveRule)
 	}
 	return draws
@@ -391,7 +391,7 @@ func (g *Game) updatePosition() {
 	}
 
 	// 75 move rule creates automatic draw
-	if !g.ignoreAutomaticDraws && g.pos.halfMoveClock >= 150 && g.method != Checkmate {
+	if !g.ignoreAutomaticDraws && g.pos.HalfMoveClock() >= 150 && g.method != Checkmate {
 		g.outcome = Draw
 		g.method = SeventyFiveMoveRule
 	}
@@ -427,8 +427,12 @@ func (g *Game) Clone() *Game {
 
 func (g *Game) numOfRepetitions() int {
 	count := 0
-	for _, pos := range g.Positions() {
-		if g.pos.samePosition(pos) {
+	// Only positions with the same side to move since the last pawn
+	// move or capture can repeat.
+	last := len(g.positions) - 1
+	clock := g.pos.HalfMoveClock()
+	for i := last; i >= 0 && last-i <= clock; i -= 2 {
+		if g.pos.samePosition(g.positions[i]) {
 			count++
 		}
 	}

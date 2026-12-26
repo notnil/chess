@@ -1,58 +1,71 @@
 package chess
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
-	"strconv"
+	"math/bits"
 	"strings"
 )
 
 // A Board represents a chess board and its relationship between squares and pieces.
 type Board struct {
-	bbWhiteKing   bitboard
-	bbWhiteQueen  bitboard
-	bbWhiteRook   bitboard
-	bbWhiteBishop bitboard
-	bbWhiteKnight bitboard
-	bbWhitePawn   bitboard
-	bbBlackKing   bitboard
-	bbBlackQueen  bitboard
-	bbBlackRook   bitboard
-	bbBlackBishop bitboard
-	bbBlackKnight bitboard
-	bbBlackPawn   bitboard
-	whiteSqs      bitboard
-	blackSqs      bitboard
-	emptySqs      bitboard
-	whiteKingSq   Square
-	blackKingSq   Square
+	overlapping *overlapMasks
+	// Indexed by PieceType - 1. Intersect with whiteSqs or blackSqs for a color.
+	pieces             [Pawn]bitboard
+	whiteSqs, blackSqs bitboard
+	whiteKingSq        Square
+	blackKingSq        Square
+}
+
+// Binary boards can describe several pieces on one square. Keep the
+// original masks for those inputs only. Once installed they are immutable.
+type pieceMasks [BlackPawn + 1]bitboard
+type overlapMasks struct{ white, black [Pawn]bitboard }
+
+func (o *overlapMasks) piece(p Piece) bitboard {
+	if p <= WhitePawn {
+		return o.white[p-1]
+	}
+	return o.black[p-BlackKing]
+}
+
+func (b *Board) place(p Piece, mask bitboard) {
+	b.pieces[p.Type()-1] |= mask
+	if p.Color() == White {
+		b.whiteSqs |= mask
+	} else {
+		b.blackSqs |= mask
+	}
+}
+
+func (b *Board) mask(p Piece) bitboard {
+	if b.overlapping != nil {
+		return b.overlapping.piece(p)
+	}
+	if p.Color() == White {
+		return b.pieces[p.Type()-1] & b.whiteSqs
+	}
+	return b.pieces[p.Type()-1] & b.blackSqs
 }
 
 // NewBoard returns a board from a square to piece mapping.
 func NewBoard(m map[Square]Piece) *Board {
 	b := &Board{}
-	for _, p1 := range allPieces {
-		bm := map[Square]bool{}
-		for sq, p2 := range m {
-			if p1 == p2 {
-				bm[sq] = true
-			}
+	for sq, p := range m {
+		if sq >= A1 && sq <= H8 && p >= WhiteKing && p <= BlackPawn {
+			b.place(p, bbForSquare(sq))
 		}
-		bb := newBitboard(bm)
-		b.setBBForPiece(p1, bb)
 	}
-	b.calcConvienceBBs(nil)
+	b.refresh()
 	return b
 }
 
 // SquareMap returns a mapping of squares to pieces.  A square is only added to the map if it is occupied.
 func (b *Board) SquareMap() map[Square]Piece {
-	m := map[Square]Piece{}
-	for sq := 0; sq < numOfSquaresInBoard; sq++ {
-		p := b.Piece(Square(sq))
-		if p != NoPiece {
-			m[Square(sq)] = p
+	m := make(map[Square]Piece, bits.OnesCount64(uint64(b.whiteSqs|b.blackSqs)))
+	for p := BlackPawn; p >= WhiteKing; p-- {
+		for bb := b.mask(p); bb != 0; {
+			m[bb.popSquare()] = p
 		}
 	}
 	return m
@@ -128,38 +141,71 @@ func (b *Board) Draw() string {
 // String implements the fmt.Stringer interface and returns
 // a string in the FEN board format: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR
 func (b *Board) String() string {
-	fen := ""
-	for r := 7; r >= 0; r-- {
-		for f := 0; f < numOfSquaresInRow; f++ {
-			sq := NewSquare(File(f), Rank(r))
-			p := b.Piece(sq)
-			if p != NoPiece {
-				fen += p.getFENChar()
-			} else {
-				fen += "1"
+	var fen strings.Builder
+	fen.Grow(71)
+	b.writeFEN(&fen)
+	return fen.String()
+}
+
+func (b *Board) writeFEN(fen *strings.Builder) {
+	for rank := Rank8; rank >= Rank1; rank-- {
+		empty := byte(0)
+		for file := FileA; file <= FileH; file++ {
+			p := b.Piece(NewSquare(file, rank))
+			if p == NoPiece {
+				empty++
+				continue
 			}
+			if empty != 0 {
+				fen.WriteByte('0' + empty)
+				empty = 0
+			}
+			fen.WriteByte(fenPieces[p])
 		}
-		if r != 0 {
-			fen += "/"
+		if empty != 0 {
+			fen.WriteByte('0' + empty)
+		}
+		if rank != Rank1 {
+			fen.WriteByte('/')
 		}
 	}
-	for i := 8; i > 1; i-- {
-		repeatStr := strings.Repeat("1", i)
-		countStr := strconv.Itoa(i)
-		fen = strings.Replace(fen, repeatStr, countStr, -1)
-	}
-	return fen
 }
 
 // Piece returns the piece for the given square.
 func (b *Board) Piece(sq Square) Piece {
-	for _, p := range allPieces {
-		bb := b.bbForPiece(p)
-		if bb.Occupied(sq) {
-			return p
+	mask := bbForSquare(sq)
+	if b.overlapping != nil {
+		for _, p := range [...]Piece{
+			WhitePawn, WhiteKnight, WhiteBishop, WhiteRook, WhiteQueen, WhiteKing,
+			BlackPawn, BlackKnight, BlackBishop, BlackRook, BlackQueen, BlackKing,
+		} {
+			if b.overlapping.piece(p)&mask != 0 {
+				return p
+			}
 		}
+		return NoPiece
 	}
-	return NoPiece
+	base := NoPiece
+	if b.whiteSqs&mask == 0 {
+		if b.blackSqs&mask == 0 {
+			return NoPiece
+		}
+		base = BlackKing - WhiteKing
+	}
+	switch {
+	case b.pieces[Pawn-1]&mask != 0:
+		return base + WhitePawn
+	case b.pieces[Knight-1]&mask != 0:
+		return base + WhiteKnight
+	case b.pieces[Bishop-1]&mask != 0:
+		return base + WhiteBishop
+	case b.pieces[Rook-1]&mask != 0:
+		return base + WhiteRook
+	case b.pieces[Queen-1]&mask != 0:
+		return base + WhiteQueen
+	default:
+		return base + WhiteKing
+	}
 }
 
 // MarshalText implements the encoding.TextMarshaler interface and returns
@@ -171,11 +217,11 @@ func (b *Board) MarshalText() (text []byte, err error) {
 // UnmarshalText implements the encoding.TextUnarshaler interface and takes
 // a string in the FEN board format: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR
 func (b *Board) UnmarshalText(text []byte) error {
-	cp, err := fenBoard(string(text))
-	if err != nil {
+	var cp Board
+	if err := parseFENBoard(&cp, string(text)); err != nil {
 		return err
 	}
-	*b = *cp
+	*b = cp
 	return nil
 }
 
@@ -184,11 +230,24 @@ func (b *Board) UnmarshalText(text []byte) error {
 // in the following order: WhiteKing, WhiteQueen, WhiteRook, WhiteBishop, WhiteKnight
 // WhitePawn, BlackKing, BlackQueen, BlackRook, BlackBishop, BlackKnight, BlackPawn
 func (b *Board) MarshalBinary() (data []byte, err error) {
-	bbs := []bitboard{b.bbWhiteKing, b.bbWhiteQueen, b.bbWhiteRook, b.bbWhiteBishop, b.bbWhiteKnight, b.bbWhitePawn,
-		b.bbBlackKing, b.bbBlackQueen, b.bbBlackRook, b.bbBlackBishop, b.bbBlackKnight, b.bbBlackPawn}
-	buf := new(bytes.Buffer)
-	err = binary.Write(buf, binary.BigEndian, bbs)
-	return buf.Bytes(), err
+	data = make([]byte, boardBytes)
+	b.putBinary(data)
+	return data, nil
+}
+
+const boardBytes = 12 * 8
+
+func (b *Board) putBinary(data []byte) {
+	if b.overlapping != nil {
+		for p := WhiteKing; p <= BlackPawn; p++ {
+			binary.BigEndian.PutUint64(data[8*(p-1):], uint64(b.overlapping.piece(p)))
+		}
+		return
+	}
+	for i, mask := range b.pieces {
+		binary.BigEndian.PutUint64(data[8*i:], uint64(mask&b.whiteSqs))
+		binary.BigEndian.PutUint64(data[boardBytes/2+8*i:], uint64(mask&b.blackSqs))
+	}
 }
 
 // UnmarshalBinary implements the encoding.BinaryUnmarshaler interface and parses
@@ -196,229 +255,160 @@ func (b *Board) MarshalBinary() (data []byte, err error) {
 // in the following order: WhiteKing, WhiteQueen, WhiteRook, WhiteBishop, WhiteKnight
 // WhitePawn, BlackKing, BlackQueen, BlackRook, BlackBishop, BlackKnight, BlackPawn
 func (b *Board) UnmarshalBinary(data []byte) error {
-	if len(data) != 96 {
+	if len(data) != boardBytes {
 		return errors.New("chess: invalid number of bytes for board unmarshal binary")
 	}
-	b.bbWhiteKing = bitboard(binary.BigEndian.Uint64(data[:8]))
-	b.bbWhiteQueen = bitboard(binary.BigEndian.Uint64(data[8:16]))
-	b.bbWhiteRook = bitboard(binary.BigEndian.Uint64(data[16:24]))
-	b.bbWhiteBishop = bitboard(binary.BigEndian.Uint64(data[24:32]))
-	b.bbWhiteKnight = bitboard(binary.BigEndian.Uint64(data[32:40]))
-	b.bbWhitePawn = bitboard(binary.BigEndian.Uint64(data[40:48]))
-	b.bbBlackKing = bitboard(binary.BigEndian.Uint64(data[48:56]))
-	b.bbBlackQueen = bitboard(binary.BigEndian.Uint64(data[56:64]))
-	b.bbBlackRook = bitboard(binary.BigEndian.Uint64(data[64:72]))
-	b.bbBlackBishop = bitboard(binary.BigEndian.Uint64(data[72:80]))
-	b.bbBlackKnight = bitboard(binary.BigEndian.Uint64(data[80:88]))
-	b.bbBlackPawn = bitboard(binary.BigEndian.Uint64(data[88:96]))
-	b.calcConvienceBBs(nil)
+	var masks pieceMasks
+	for p := WhiteKing; p <= BlackPawn; p++ {
+		masks[p] = bitboard(binary.BigEndian.Uint64(data[8*(p-1):]))
+	}
+	b.setMasks(masks)
+	b.refresh()
 	return nil
 }
 
-func (b *Board) update(m *Move) {
-	p1 := b.Piece(m.s1)
-	s1BB := bbForSquare(m.s1)
-	s2BB := bbForSquare(m.s2)
-
-	// move s1 piece to s2
-	for _, p := range allPieces {
-		bb := b.bbForPiece(p)
-		// remove what was at s2
-		b.setBBForPiece(p, bb & ^s2BB)
-		// move what was at s1 to s2
-		if bb.Occupied(m.s1) {
-			bb = b.bbForPiece(p)
-			b.setBBForPiece(p, (bb & ^s1BB)|s2BB)
+func (b *Board) setMasks(masks pieceMasks) {
+	b.pieces = [Pawn]bitboard{}
+	b.whiteSqs, b.blackSqs = 0, 0
+	b.overlapping = nil
+	for p := WhiteKing; p <= BlackPawn; p++ {
+		if masks[p]&(b.whiteSqs|b.blackSqs) != 0 && b.overlapping == nil {
+			b.overlapping = new(overlapMasks)
+			copy(b.overlapping.white[:], masks[WhiteKing:BlackKing])
+			copy(b.overlapping.black[:], masks[BlackKing:])
 		}
+		b.place(p, masks[p])
 	}
-	// check promotion
-	if m.promo != NoPieceType {
-		newPiece := NewPiece(m.promo, p1.Color())
-		// remove pawn
-		bbPawn := b.bbForPiece(p1)
-		b.setBBForPiece(p1, bbPawn & ^s2BB)
-		// add promo piece
-		bbPromo := b.bbForPiece(newPiece)
-		b.setBBForPiece(newPiece, bbPromo|s2BB)
-	}
-	// remove captured en passant piece
-	if m.HasTag(EnPassant) {
-		if p1.Color() == White {
-			b.bbBlackPawn = ^(bbForSquare(m.s2) << 8) & b.bbBlackPawn
-		} else {
-			b.bbWhitePawn = ^(bbForSquare(m.s2) >> 8) & b.bbWhitePawn
-		}
-	}
-	// move rook for castle
-	if p1.Color() == White && m.HasTag(KingSideCastle) {
-		b.bbWhiteRook = (b.bbWhiteRook & ^bbForSquare(H1) | bbForSquare(F1))
-	} else if p1.Color() == White && m.HasTag(QueenSideCastle) {
-		b.bbWhiteRook = (b.bbWhiteRook & ^bbForSquare(A1)) | bbForSquare(D1)
-	} else if p1.Color() == Black && m.HasTag(KingSideCastle) {
-		b.bbBlackRook = (b.bbBlackRook & ^bbForSquare(H8) | bbForSquare(F8))
-	} else if p1.Color() == Black && m.HasTag(QueenSideCastle) {
-		b.bbBlackRook = (b.bbBlackRook & ^bbForSquare(A8)) | bbForSquare(D8)
-	}
-	b.calcConvienceBBs(m)
 }
 
-func (b *Board) calcConvienceBBs(m *Move) {
-	whiteSqs := b.bbWhiteKing | b.bbWhiteQueen | b.bbWhiteRook | b.bbWhiteBishop | b.bbWhiteKnight | b.bbWhitePawn
-	blackSqs := b.bbBlackKing | b.bbBlackQueen | b.bbBlackRook | b.bbBlackBishop | b.bbBlackKnight | b.bbBlackPawn
-	emptySqs := ^(whiteSqs | blackSqs)
-	b.whiteSqs = whiteSqs
-	b.blackSqs = blackSqs
-	b.emptySqs = emptySqs
-	if m == nil {
-		b.whiteKingSq = NoSquare
-		b.blackKingSq = NoSquare
-
-		for sq := 0; sq < numOfSquaresInBoard; sq++ {
-			sqr := Square(sq)
-			if b.bbWhiteKing.Occupied(sqr) {
-				b.whiteKingSq = sqr
-			} else if b.bbBlackKing.Occupied(sqr) {
-				b.blackKingSq = sqr
-			}
+func (b *Board) update(m *Move, p1 Piece) {
+	from, to := bbForSquare(m.s1), bbForSquare(m.s2)
+	if b.overlapping != nil || (m.HasTag(KingSideCastle|QueenSideCastle) && b.castleTargetOccupied(m, p1)) {
+		b.updateExpanded(m, p1)
+	} else {
+		own, enemy := &b.whiteSqs, &b.blackSqs
+		if p1 > WhitePawn {
+			own, enemy = enemy, own
 		}
-	} else if m.s1 == b.whiteKingSq {
+		// Update accepts unvalidated moves that may omit the Capture tag.
+		if (b.whiteSqs|b.blackSqs)&to != 0 {
+			b.pieces[b.Piece(m.s2).Type()-1] &^= to
+			b.whiteSqs &^= to
+			b.blackSqs &^= to
+		}
+		if p1 != NoPiece {
+			*own = *own&^from | to
+			pt := p1.Type()
+			b.pieces[pt-1] &^= from
+			if m.Promo() != NoPieceType {
+				pt = m.Promo()
+			}
+			b.pieces[pt-1] |= to
+		}
+		if m.HasTag(EnPassant) {
+			captured := to << 8
+			if p1.Color() != White {
+				captured = to >> 8
+			}
+			captured &= b.pieces[Pawn-1] & *enemy
+			*enemy &^= captured
+			b.pieces[Pawn-1] &^= captured
+		}
+		if m.HasTag(KingSideCastle|QueenSideCastle) && p1 != NoPiece {
+			start := A1
+			if p1 > WhitePawn {
+				start = A8
+			}
+			rookFrom, rookTo := start, start+3
+			if m.HasTag(KingSideCastle) {
+				rookFrom, rookTo = start+7, start+5
+			}
+			source := bbForSquare(rookFrom) & *own & b.pieces[Rook-1]
+			target := bbForSquare(rookTo)
+			b.pieces[Rook-1] = b.pieces[Rook-1]&^source | target
+			*own = *own&^source | target
+		}
+	}
+	if m.s1 == b.whiteKingSq {
 		b.whiteKingSq = m.s2
 	} else if m.s1 == b.blackKingSq {
 		b.blackKingSq = m.s2
 	}
 }
 
-func (b *Board) copy() *Board {
-	return &Board{
-		whiteSqs:      b.whiteSqs,
-		blackSqs:      b.blackSqs,
-		emptySqs:      b.emptySqs,
-		whiteKingSq:   b.whiteKingSq,
-		blackKingSq:   b.blackKingSq,
-		bbWhiteKing:   b.bbWhiteKing,
-		bbWhiteQueen:  b.bbWhiteQueen,
-		bbWhiteRook:   b.bbWhiteRook,
-		bbWhiteBishop: b.bbWhiteBishop,
-		bbWhiteKnight: b.bbWhiteKnight,
-		bbWhitePawn:   b.bbWhitePawn,
-		bbBlackKing:   b.bbBlackKing,
-		bbBlackQueen:  b.bbBlackQueen,
-		bbBlackRook:   b.bbBlackRook,
-		bbBlackBishop: b.bbBlackBishop,
-		bbBlackKnight: b.bbBlackKnight,
-		bbBlackPawn:   b.bbBlackPawn,
+// An unvalidated castle may place a rook on an occupied square.
+func (b *Board) castleTargetOccupied(m *Move, p Piece) bool {
+	sq := D1
+	if m.HasTag(KingSideCastle) {
+		sq = F1
 	}
+	if p > WhitePawn {
+		sq += 56
+	}
+	return (b.whiteSqs | b.blackSqs).Occupied(sq)
 }
 
-func (b *Board) isOccupied(sq Square) bool {
-	return !b.emptySqs.Occupied(sq)
+// Keep distinct pieces on overlapping squares when updating analysis boards.
+func (b *Board) updateExpanded(m *Move, p1 Piece) {
+	var pieces pieceMasks
+	for p := WhiteKing; p <= BlackPawn; p++ {
+		pieces[p] = b.mask(p)
+	}
+	from, to := bbForSquare(m.s1), bbForSquare(m.s2)
+	// Update also accepts unvalidated moves, so do not rely on the Capture tag.
+	if (b.whiteSqs|b.blackSqs)&to != 0 {
+		pieces[b.Piece(m.s2)] &^= to
+	}
+	if p1 != NoPiece {
+		if m.Promo() == NoPieceType {
+			pieces[p1] = pieces[p1]&^from | to
+		} else {
+			pieces[p1] &^= from
+			pieces[NewPiece(m.Promo(), p1.Color())] |= to
+		}
+	}
+	if m.HasTag(EnPassant) {
+		if p1.Color() == White {
+			pieces[BlackPawn] &^= to << 8
+		} else {
+			pieces[WhitePawn] &^= to >> 8
+		}
+	}
+	if m.HasTag(KingSideCastle|QueenSideCastle) && p1 != NoPiece {
+		rook, start := WhiteRook, A1
+		if p1.Color() == Black {
+			rook, start = BlackRook, A8
+		}
+		if m.HasTag(KingSideCastle) {
+			pieces[rook] = pieces[rook]&^bbForSquare(start+7) | bbForSquare(start+5)
+		} else {
+			pieces[rook] = pieces[rook]&^bbForSquare(start) | bbForSquare(start+3)
+		}
+	}
+	b.setMasks(pieces)
+}
+
+func (b *Board) refresh() {
+	// A missing king has no set bits, yielding NoSquare.
+	b.whiteKingSq = 63 - Square(bits.TrailingZeros64(uint64(b.mask(WhiteKing))))
+	b.blackKingSq = 63 - Square(bits.TrailingZeros64(uint64(b.mask(BlackKing))))
 }
 
 func (b *Board) hasSufficientMaterial() bool {
 	// queen, rook, or pawn exist
-	if (b.bbWhiteQueen | b.bbWhiteRook | b.bbWhitePawn |
-		b.bbBlackQueen | b.bbBlackRook | b.bbBlackPawn) > 0 {
+	if b.pieces[Queen-1]|b.pieces[Rook-1]|b.pieces[Pawn-1] > 0 {
 		return true
 	}
 	// if king is missing then it is a test
-	if b.bbWhiteKing == 0 || b.bbBlackKing == 0 {
+	if b.mask(WhiteKing) == 0 || b.mask(BlackKing) == 0 {
 		return true
 	}
-	count := map[PieceType]int{}
-	pieceMap := b.SquareMap()
-	for _, p := range pieceMap {
-		count[p.Type()]++
+	knights := b.pieces[Knight-1]
+	bishops := b.pieces[Bishop-1]
+	if knights != 0 {
+		return bishops != 0 || knights&(knights-1) != 0
 	}
-	// 	king versus king
-	if count[Bishop] == 0 && count[Knight] == 0 {
-		return false
-	}
-	// king and bishop versus king
-	if count[Bishop] == 1 && count[Knight] == 0 {
-		return false
-	}
-	// king and knight versus king
-	if count[Bishop] == 0 && count[Knight] == 1 {
-		return false
-	}
-	// king and bishop(s) versus king and bishop(s) with the bishops on the same colour.
-	if count[Knight] == 0 {
-		whiteCount := 0
-		blackCount := 0
-		for sq, p := range pieceMap {
-			if p.Type() == Bishop {
-				switch sq.color() {
-				case White:
-					whiteCount++
-				case Black:
-					blackCount++
-				}
-			}
-		}
-		if whiteCount == 0 || blackCount == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (b *Board) bbForPiece(p Piece) bitboard {
-	switch p {
-	case WhiteKing:
-		return b.bbWhiteKing
-	case WhiteQueen:
-		return b.bbWhiteQueen
-	case WhiteRook:
-		return b.bbWhiteRook
-	case WhiteBishop:
-		return b.bbWhiteBishop
-	case WhiteKnight:
-		return b.bbWhiteKnight
-	case WhitePawn:
-		return b.bbWhitePawn
-	case BlackKing:
-		return b.bbBlackKing
-	case BlackQueen:
-		return b.bbBlackQueen
-	case BlackRook:
-		return b.bbBlackRook
-	case BlackBishop:
-		return b.bbBlackBishop
-	case BlackKnight:
-		return b.bbBlackKnight
-	case BlackPawn:
-		return b.bbBlackPawn
-	}
-	return bitboard(0)
-}
-
-func (b *Board) setBBForPiece(p Piece, bb bitboard) {
-	switch p {
-	case WhiteKing:
-		b.bbWhiteKing = bb
-	case WhiteQueen:
-		b.bbWhiteQueen = bb
-	case WhiteRook:
-		b.bbWhiteRook = bb
-	case WhiteBishop:
-		b.bbWhiteBishop = bb
-	case WhiteKnight:
-		b.bbWhiteKnight = bb
-	case WhitePawn:
-		b.bbWhitePawn = bb
-	case BlackKing:
-		b.bbBlackKing = bb
-	case BlackQueen:
-		b.bbBlackQueen = bb
-	case BlackRook:
-		b.bbBlackRook = bb
-	case BlackBishop:
-		b.bbBlackBishop = bb
-	case BlackKnight:
-		b.bbBlackKnight = bb
-	case BlackPawn:
-		b.bbBlackPawn = bb
-	default:
-		panic("invalid piece")
-	}
+	// Bishops alone need access to both square colors.
+	const dark bitboard = 0xaa55aa55aa55aa55
+	return bishops&dark != 0 && bishops&^dark != 0
 }

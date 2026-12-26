@@ -47,26 +47,28 @@ func (UCINotation) Encode(pos *Position, m *Move) string {
 // Decode implements the Decoder interface.
 func (UCINotation) Decode(pos *Position, s string) (*Move, error) {
 	l := len(s)
-	err := fmt.Errorf(`chess: failed to decode long algebraic notation text "%s" for position %s`, s, pos)
+	invalid := func() error {
+		return fmt.Errorf(`chess: failed to decode long algebraic notation text "%s" for position %s`, s, pos)
+	}
 	if l < 4 || l > 5 {
-		return nil, err
+		return nil, invalid()
 	}
-	s1, ok := strToSquareMap[s[0:2]]
+	s1, ok := parseSquare(s[0:2])
 	if !ok {
-		return nil, err
+		return nil, invalid()
 	}
-	s2, ok := strToSquareMap[s[2:4]]
+	s2, ok := parseSquare(s[2:4])
 	if !ok {
-		return nil, err
+		return nil, invalid()
 	}
 	promo := NoPieceType
 	if l == 5 {
 		promo = pieceTypeFromChar(s[4:5])
 		if promo == NoPieceType {
-			return nil, err
+			return nil, invalid()
 		}
 	}
-	m := &Move{s1: s1, s2: s2, promo: promo}
+	m := &Move{s1: s1, s2: s2, flags: promotionBits(promo)}
 	if pos == nil {
 		return m, nil
 	}
@@ -110,7 +112,7 @@ func (AlgebraicNotation) Encode(pos *Position, m *Move) string {
 	}
 	p := pos.Board().Piece(m.S1())
 	pChar := charFromPieceType(p.Type())
-	s1Str := formS1(pos, m)
+	s1Str := formS1(pos, m, p)
 	capChar := ""
 	if m.HasTag(Capture) || m.HasTag(EnPassant) {
 		capChar = "x"
@@ -118,7 +120,7 @@ func (AlgebraicNotation) Encode(pos *Position, m *Move) string {
 			capChar = m.s1.File().String() + "x"
 		}
 	}
-	promoText := charForPromo(m.promo)
+	promoText := charForPromo(m.Promo())
 	return pChar + s1Str + capChar + m.s2.String() + promoText + checkChar
 }
 
@@ -135,13 +137,8 @@ func algebraicNotationParts(s string) (string, string, string, string, string, s
 
 func (AlgebraicNotation) Decode(pos *Position, s string) (*Move, error) {
 	s = sanitizeNotationString(s)
-	for _, m := range pos.ValidMoves() {
-		for _, v := range notationVariants(s) {
-			moveStr := AlgebraicNotation{}.Encode(pos, m)
-			if moveStr == v {
-				return m, nil
-			}
-		}
+	if m := matchAlgebraic(pos, s, AlgebraicNotation{}); m != nil {
+		return m, nil
 	}
 	return nil, fmt.Errorf("chess: could not decode algebraic notation %s for position %s", s, pos.String())
 }
@@ -176,20 +173,15 @@ func (LongAlgebraicNotation) Encode(pos *Position, m *Move) string {
 			capChar = m.s1.File().String() + "x"
 		}
 	}
-	promoText := charForPromo(m.promo)
+	promoText := charForPromo(m.Promo())
 	return pChar + s1Str + capChar + m.s2.String() + promoText + checkChar
 }
 
 // Decode implements the Decoder interface.
 func (LongAlgebraicNotation) Decode(pos *Position, s string) (*Move, error) {
 	s = sanitizeNotationString(s)
-	for _, m := range pos.ValidMoves() {
-		for _, v := range notationVariants(s) {
-			moveStr := LongAlgebraicNotation{}.Encode(pos, m)
-			if moveStr == v {
-				return m, nil
-			}
-		}
+	if m := matchAlgebraic(pos, s, LongAlgebraicNotation{}); m != nil {
+		return m, nil
 	}
 	return nil, fmt.Errorf("chess: could not decode long algebraic notation %s for position %s", s, pos.String())
 }
@@ -205,14 +197,13 @@ func getCheckChar(pos *Position, move *Move) string {
 	return "+"
 }
 
-func formS1(pos *Position, m *Move) string {
-	p := pos.board.Piece(m.s1)
+func formS1(pos *Position, m *Move, p Piece) string {
 	if p.Type() == Pawn {
 		return ""
 	}
 
 	var req, fileReq, rankReq bool
-	moves := pos.ValidMoves()
+	moves := pos.moves()
 
 	for _, mv := range moves {
 		if mv.s1 != m.s1 && mv.s2 == m.s2 && p == pos.board.Piece(mv.s1) {
@@ -285,10 +276,42 @@ func sanitizeNotationString(s string) string {
 	return s
 }
 
-func notationVariants(s string) []string {
-	return []string{
-		s,
-		s + "+",
-		s + "#",
+// Both algebraic forms end in a destination, optional promotion and
+// optional check suffix. Only encode candidates for that destination so
+// the encoder still handles disambiguation and strict capture syntax.
+func matchAlgebraic(pos *Position, s string, enc Encoder) *Move {
+	end := len(s)
+	if end > 0 && (s[end-1] == '+' || s[end-1] == '#') {
+		end--
 	}
+	if end >= 2 && s[end-2] == '=' {
+		end -= 2
+	}
+	if end < 2 {
+		return nil
+	}
+	dst := NoSquare
+	if s[0] != 'O' {
+		var ok bool
+		dst, ok = parseSquare(s[end-2 : end])
+		if !ok {
+			return nil
+		}
+	}
+	moves := pos.moves()
+	for i := range moves {
+		m := &moves[i]
+		if dst == NoSquare {
+			if !m.HasTag(KingSideCastle | QueenSideCastle) {
+				continue
+			}
+		} else if m.s2 != dst {
+			continue
+		}
+		text := enc.Encode(pos, m)
+		if text == s || strings.TrimSuffix(strings.TrimSuffix(text, "+"), "#") == s {
+			return m
+		}
+	}
+	return nil
 }

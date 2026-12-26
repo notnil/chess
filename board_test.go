@@ -1,8 +1,34 @@
 package chess
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 )
+
+func TestOverlappingBinaryMasks(t *testing.T) {
+	// The binary format allows input that cannot be expressed in FEN.
+	data := make([]byte, boardBytes)
+	for _, p := range []Piece{WhiteRook, BlackBishop} {
+		binary.BigEndian.PutUint64(data[8*(p-1):], uint64(bbForSquare(A1)))
+	}
+	var b Board
+	if err := b.UnmarshalBinary(data); err != nil {
+		t.Fatal(err)
+	}
+	if b.Piece(A1) != WhiteRook {
+		t.Fatal("white must take precedence on an overlapping square")
+	}
+	next := b
+	next.update(&Move{s1: A1, s2: A2}, WhiteRook)
+	if next.Piece(A1) != BlackBishop || next.Piece(A2) != WhiteRook {
+		t.Fatal("moving the rook must leave the bishop in place")
+	}
+	got, err := b.MarshalBinary()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("original binary masks changed: %x (%v)", got, err)
+	}
+}
 
 func TestBoardTextSerialization(t *testing.T) {
 	fen := "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"

@@ -1,271 +1,490 @@
 package chess
 
-type engine struct{}
+import "math/bits"
 
-func (engine) CalcMoves(pos *Position, first bool) []*Move {
-	// generate possible moves
-	moves := standardMoves(pos, first)
-	// return moves including castles
-	return append(moves, castleMoves(pos)...)
+// The highest bit represents A1. Taking it first preserves square order.
+func (bb *bitboard) popSquare() Square {
+	sq := Square(bits.LeadingZeros64(uint64(*bb)))
+	*bb &^= bbForSquare(sq)
+	return sq
 }
 
-func (engine) Status(pos *Position) Method {
-	hasMove := false
-	if pos.validMoves != nil {
-		hasMove = len(pos.validMoves) > 0
-	} else {
-		hasMove = len(engine{}.CalcMoves(pos, true)) > 0
-	}
-	if !pos.inCheck && !hasMove {
-		return Stalemate
-	} else if pos.inCheck && !hasMove {
-		return Checkmate
-	}
-	return NoMethod
+// The two colors normally share the same piece-type masks.
+type sidePieces struct {
+	types   *[Pawn]bitboard
+	squares bitboard
 }
 
-var (
-	promoPieceTypes = []PieceType{Queen, Rook, Bishop, Knight}
-)
+func (s sidePieces) pieces(pt PieceType) bitboard { return s.types[pt-1] & s.squares }
 
-func standardMoves(pos *Position, first bool) []*Move {
-	// compute allowed destination bitboard
-	bbAllowed := ^pos.board.whiteSqs
-	if pos.Turn() == Black {
-		bbAllowed = ^pos.board.blackSqs
+func (b *Board) side(c Color) sidePieces {
+	s := sidePieces{&b.pieces, b.whiteSqs}
+	if c == Black {
+		s.squares = b.blackSqs
 	}
-	moves := []*Move{}
-	// iterate through pieces to find possible moves
-	for _, p := range allPieces {
-		if pos.Turn() != p.Color() {
-			continue
-		}
-		// iterate through possible starting squares for piece
-		s1BB := pos.board.bbForPiece(p)
-		if s1BB == 0 {
-			continue
-		}
-		for s1 := 0; s1 < numOfSquaresInBoard; s1++ {
-			if s1BB&bbForSquare(Square(s1)) == 0 {
-				continue
-			}
-			// iterate through possible destination squares for piece
-			s2BB := bbForPossibleMoves(pos, p.Type(), Square(s1)) & bbAllowed
-			if s2BB == 0 {
-				continue
-			}
-			for s2 := 0; s2 < numOfSquaresInBoard; s2++ {
-				if s2BB&bbForSquare(Square(s2)) == 0 {
-					continue
-				}
-				// add promotions if pawn on promo square
-				if (p == WhitePawn && Square(s2).Rank() == Rank8) || (p == BlackPawn && Square(s2).Rank() == Rank1) {
-					for _, pt := range promoPieceTypes {
-						m := &Move{s1: Square(s1), s2: Square(s2), promo: pt}
-						addTags(m, pos)
-						// filter out moves that put king into check
-						if !m.HasTag(inCheck) {
-							moves = append(moves, m)
-							if first {
-								return moves
-							}
-						}
-					}
-				} else {
-					m := &Move{s1: Square(s1), s2: Square(s2)}
-					addTags(m, pos)
-					// filter out moves that put king into check
-					if !m.HasTag(inCheck) {
-						moves = append(moves, m)
-						if first {
-							return moves
-						}
-					}
-				}
-			}
+	if b.overlapping != nil {
+		if c == White {
+			s.types = &b.overlapping.white
+		} else {
+			s.types = &b.overlapping.black
 		}
 	}
-	return moves
+	return s
 }
 
-func addTags(m *Move, pos *Position) {
-	p := pos.board.Piece(m.s1)
-	if pos.board.isOccupied(m.s2) {
-		m.addTag(Capture)
-	} else if m.s2 == pos.enPassantSquare && p.Type() == Pawn {
-		m.addTag(EnPassant)
+func (b *Board) kingSquare(c Color) Square {
+	if c == White {
+		return b.whiteKingSq
 	}
-	// determine if in check after move (makes move invalid)
-	cp := pos.copy()
-	cp.board.update(m)
-	if isInCheck(cp) {
-		m.addTag(inCheck)
-	}
-	// determine if opponent in check after move
-	cp.turn = cp.turn.Other()
-	if isInCheck(cp) {
-		m.addTag(Check)
-	}
+	return b.blackKingSq
 }
 
 func isInCheck(pos *Position) bool {
-	kingSq := pos.board.whiteKingSq
-	if pos.Turn() == Black {
-		kingSq = pos.board.blackKingSq
-	}
-	// king should only be missing in tests / examples
-	if kingSq == NoSquare {
-		return false
-	}
-	return squaresAreAttacked(pos, kingSq)
+	sq := pos.board.kingSquare(pos.turn)
+	return sq != NoSquare && squaresAreAttacked(pos, sq)
 }
 
-func squaresAreAttacked(pos *Position, sqs ...Square) bool {
-	otherColor := pos.Turn().Other()
-	occ := ^pos.board.emptySqs
-	for _, sq := range sqs {
-		// hot path check to see if attack vector is possible
-		s2BB := pos.board.blackSqs
-		if pos.Turn() == Black {
-			s2BB = pos.board.whiteSqs
-		}
-		if ((diaAttack(occ, sq)|hvAttack(occ, sq))&s2BB)|(bbKnightMoves[sq]&s2BB) == 0 {
-			continue
-		}
-		// check queen attack vector
-		queenBB := pos.board.bbForPiece(NewPiece(Queen, otherColor))
-		bb := (diaAttack(occ, sq) | hvAttack(occ, sq)) & queenBB
-		if bb != 0 {
-			return true
-		}
-		// check rook attack vector
-		rookBB := pos.board.bbForPiece(NewPiece(Rook, otherColor))
-		bb = hvAttack(occ, sq) & rookBB
-		if bb != 0 {
-			return true
-		}
-		// check bishop attack vector
-		bishopBB := pos.board.bbForPiece(NewPiece(Bishop, otherColor))
-		bb = diaAttack(occ, sq) & bishopBB
-		if bb != 0 {
-			return true
-		}
-		// check knight attack vector
-		knightBB := pos.board.bbForPiece(NewPiece(Knight, otherColor))
-		bb = bbKnightMoves[sq] & knightBB
-		if bb != 0 {
-			return true
-		}
-		// check pawn attack vector
-		if pos.Turn() == White {
-			capRight := (pos.board.bbBlackPawn & ^bbFileH & ^bbRank1) << 7
-			capLeft := (pos.board.bbBlackPawn & ^bbFileA & ^bbRank1) << 9
-			bb = (capRight | capLeft) & bbForSquare(sq)
-			if bb != 0 {
-				return true
-			}
-		} else {
-			capRight := (pos.board.bbWhitePawn & ^bbFileH & ^bbRank8) >> 9
-			capLeft := (pos.board.bbWhitePawn & ^bbFileA & ^bbRank8) >> 7
-			bb = (capRight | capLeft) & bbForSquare(sq)
-			if bb != 0 {
-				return true
-			}
-		}
-		// check king attack vector
-		kingBB := pos.board.bbForPiece(NewPiece(King, otherColor))
-		bb = bbKingMoves[sq] & kingBB
-		if bb != 0 {
+func squaresAreAttacked(pos *Position, squares ...Square) bool {
+	enemy := pos.board.side(pos.turn.Other())
+	for _, sq := range squares {
+		if attacked(sq, pos.board.whiteSqs|pos.board.blackSqs, enemy, pos.turn) {
 			return true
 		}
 	}
 	return false
 }
 
-func bbForPossibleMoves(pos *Position, pt PieceType, sq Square) bitboard {
-	switch pt {
-	case King:
-		return bbKingMoves[sq]
-	case Queen:
-		return diaAttack(^pos.board.emptySqs, sq) | hvAttack(^pos.board.emptySqs, sq)
-	case Rook:
-		return hvAttack(^pos.board.emptySqs, sq)
-	case Bishop:
-		return diaAttack(^pos.board.emptySqs, sq)
-	case Knight:
-		return bbKnightMoves[sq]
-	case Pawn:
-		return pawnMoves(pos, sq)
-	}
-	return bitboard(0)
+func (s sidePieces) shortRange(sq Square, turn Color) bitboard {
+	return (bbKnightMoves[sq]&s.types[Knight-1] |
+		bbKingMoves[sq]&s.types[King-1] |
+		pawnAttacks[turn][sq]&s.types[Pawn-1]) & s.squares
 }
 
-// TODO can calc isInCheck twice
-func castleMoves(pos *Position) []*Move {
-	moves := []*Move{}
-	kingSide := pos.castleRights.CanCastle(pos.Turn(), KingSide)
-	queenSide := pos.castleRights.CanCastle(pos.Turn(), QueenSide)
-	// white king side
-	if pos.turn == White && kingSide &&
-		(^pos.board.emptySqs&(bbForSquare(F1)|bbForSquare(G1))) == 0 &&
-		!squaresAreAttacked(pos, F1, G1) &&
-		!pos.inCheck {
-		m := &Move{s1: E1, s2: G1}
-		m.addTag(KingSideCastle)
-		addTags(m, pos)
+// Trace attacks outwards from the target. A captured piece on the target
+// itself cannot attack it, so the original piece sets work for king captures.
+func attacked(sq Square, occupied bitboard, enemy sidePieces, turn Color) bool {
+	if enemy.shortRange(sq, turn) != 0 {
+		return true
+	}
+	rooks := (enemy.pieces(Rook) | enemy.pieces(Queen)) & bbRookMoves[sq]
+	bishops := (enemy.pieces(Bishop) | enemy.pieces(Queen)) & bbBishopMoves[sq]
+	return rooks != 0 && hvAttack(occupied, sq)&rooks != 0 ||
+		bishops != 0 && diaAttack(occupied, sq)&bishops != 0
+}
+
+// kingThreats finds current checkers and single blockers on sliding attack
+// lines. For our king these blockers may be pinned. For the other king they
+// may give discovered check.
+func kingThreats(sq Square, occupied bitboard, enemy sidePieces, turn Color) (checkers, blockers bitboard) {
+	if sq == NoSquare {
+		return 0, 0
+	}
+	checkers = enemy.shortRange(sq, turn)
+	sliders := (enemy.pieces(Rook)|enemy.pieces(Queen))&bbRookMoves[sq] |
+		(enemy.pieces(Bishop)|enemy.pieces(Queen))&bbBishopMoves[sq]
+	for sliders != 0 {
+		attacker := sliders.popSquare()
+		obstacles := between[sq][attacker] & occupied
+		if obstacles == 0 {
+			checkers |= bbForSquare(attacker)
+		} else if obstacles&(obstacles-1) == 0 {
+			blockers |= obstacles
+		}
+	}
+	return checkers, blockers
+}
+
+// Only called for two distinct squares on the same rank, file or diagonal.
+func line(a, b Square) bitboard {
+	switch {
+	case a.Rank() == b.Rank():
+		return bbRanks[a.Rank()]
+	case a.File() == b.File():
+		return bbFiles[a.File()]
+	case bbDiagonals[a]&bbForSquare(b) != 0:
+		return bbDiagonals[a]
+	default:
+		return bbAntiDiagonals[a]
+	}
+}
+
+// generate appends legal moves in piece, origin and destination order.
+// For Status, only the boolean result matters. Stop as soon as a legal
+// move exists, before computing check tags or expanding promotions.
+func (pos *Position) generate(moves []Move, first bool) ([]Move, bool) {
+	b := pos.board
+	us, them := pos.turn, pos.turn.Other()
+	own, enemy := b.side(us), b.side(them)
+	king, otherKing := b.kingSquare(us), b.kingSquare(them)
+	occupied := b.whiteSqs | b.blackSqs
+	targets := ^own.squares
+
+	checkers, pinned := kingThreats(king, occupied, enemy, us)
+	evasions := targets
+	if checkers != 0 {
+		// A non-king move must capture the checker or interpose.
+		evasions = 0
+		if checkers&(checkers-1) == 0 {
+			evasions = checkers | between[king][bits.LeadingZeros64(uint64(checkers))]
+		}
+	}
+
+	var ep bitboard
+	if pos.enPassantSquare != NoSquare {
+		ep = bbForSquare(pos.enPassantSquare) &^ occupied
+	}
+	// Compute unobstructed pushes for all pawns at once. Filter for
+	// check evasions only after deriving the double pushes, since the
+	// intermediate square need not block the check.
+	pawns := own.pieces(Pawn)
+	var pushes, doubles bitboard
+	captures := enemy.squares | ep
+	if us == White {
+		pushes = pawns >> 8 &^ occupied
+		doubles = (pushes & bbRank3) >> 8 &^ occupied
+	} else {
+		pushes = pawns << 8 &^ occupied
+		doubles = (pushes & bbRank6) << 8 &^ occupied
+	}
+	pushes &= evasions
+	doubles &= evasions
+	if first && pushes&^ep != 0 && pinned&pawns == 0 {
+		return nil, true
+	}
+
+	// A king or slider needs at least one adjacent non-friendly
+	// square in a direction it can move. Find all such origins at once.
+	horizontal := (targets&^bbFileA)<<1 | (targets&^bbFileH)>>1
+	orthogonal := horizontal | targets<<8 | targets>>8
+	diagonal := horizontal<<8 | horizontal>>8
+	adjacent := orthogonal | diagonal
+	mobile := [Knight + 1]bitboard{
+		King: adjacent, Queen: adjacent, Rook: orthogonal,
+		Bishop: diagonal, Knight: ^bitboard(0),
+	}
+
+	var checks [Pawn + 1]bitboard
+	var discover, alreadyChecking bitboard
+	if !first && otherKing != NoSquare {
+		alreadyChecking, discover = kingThreats(otherKing, occupied, own, them)
+		checks[King] = bbKingMoves[otherKing]
+		checks[Knight] = bbKnightMoves[otherKing]
+		checks[Pawn] = pawnAttacks[them][otherKing]
+		// Blocked or absent sliders cannot give a direct check.
+		queens := own.pieces(Queen) & adjacent
+		if queens|own.pieces(Rook)&orthogonal != 0 {
+			checks[Rook] = hvAttack(occupied, otherKing)
+		}
+		if queens|own.pieces(Bishop)&diagonal != 0 {
+			checks[Bishop] = diaAttack(occupied, otherKing)
+		}
+		checks[Queen] = checks[Rook] | checks[Bishop]
+	}
+	for pt := King; pt <= Knight; pt++ {
+		for origins := own.pieces(pt) & mobile[pt]; origins != 0; {
+			from := origins.popSquare()
+			var dest bitboard
+			switch pt {
+			case King:
+				dest = bbKingMoves[from] & targets
+				dest = safeKingMoves(dest, occupied&^bbForSquare(from), enemy, us, first)
+			case Queen:
+				dest = (diaAttack(occupied, from) | hvAttack(occupied, from)) & evasions
+			case Rook:
+				dest = hvAttack(occupied, from) & evasions
+			case Bishop:
+				dest = diaAttack(occupied, from) & evasions
+			case Knight:
+				dest = bbKnightMoves[from] & evasions
+			}
+			if pinned&bbForSquare(from) != 0 {
+				dest &= line(king, from)
+			}
+			if dest == 0 {
+				continue
+			}
+			if first {
+				return nil, true
+			}
+			// In analysis positions the non-moving king can already be in check.
+			if alreadyChecking != 0 {
+				moves = pos.appendSpecial(moves, from, dest, pt)
+				continue
+			}
+			check := checks[pt]
+			if discover&bbForSquare(from) != 0 {
+				check |= ^line(otherKing, from)
+			}
+			moves = appendTargets(moves, from, dest, occupied, check)
+		}
+	}
+	// Work backwards from targets to skip blocked pawns before the loop.
+	captureOrigins := pawns & pawnCaptures(captures, them)
+	if !first && pawns != 0 && captureOrigins|checkers|alreadyChecking == 0 &&
+		pawns&(pinned|discover|bbRank1|bbRank8) == 0 &&
+		(pushes|doubles)&(bbRank1|bbRank8|checks[Pawn]|ep) == 0 {
+		moves = appendPushes(moves, us, pushes, doubles)
+		pawns = 0
+	} else if us == White {
+		pawns = captureOrigins | pushes<<8 | doubles<<16
+	} else {
+		pawns = captureOrigins | pushes>>8 | doubles>>16
+	}
+	// Merge pushes and captures by origin to preserve the public move order.
+	for pawns != 0 {
+		from := pawns.popSquare()
+		fromBB := bbForSquare(from)
+		dest := pawnAttacks[us][from] & captures
+		if us == White {
+			dest |= (fromBB>>8)&pushes | (fromBB>>16)&doubles
+		} else {
+			dest |= (fromBB<<8)&pushes | (fromBB<<16)&doubles
+		}
+		// En passant can both evade a check and expose a new one by
+		// removing a piece from a third square. Verify it on the updated board.
+		enPassant := dest & ep
+		dest &= evasions
+		if pinned&fromBB != 0 {
+			dest &= line(king, from)
+		}
+		dest |= enPassant
+		if dest == 0 {
+			continue
+		}
+		if enPassant != 0 || alreadyChecking != 0 {
+			n := len(moves)
+			moves = pos.appendSpecial(moves, from, dest, Pawn)
+			if first && len(moves) > n {
+				return nil, true
+			}
+			continue
+		}
+		if first {
+			return nil, true
+		}
+		var discovered bitboard
+		if discover&fromBB != 0 {
+			discovered = ^line(otherKing, from)
+		}
+		if dest&(bbRank1|bbRank8) != 0 {
+			moves = appendPromotions(moves, from, dest, occupied, otherKing, discovered)
+			continue
+		}
+		check := checks[Pawn] | discovered
+		moves = appendTargets(moves, from, dest, occupied, check)
+	}
+	if pos.rights != 0 && !pos.inCheck {
+		moves = pos.castles(moves)
+	}
+	return moves, len(moves) != 0
+}
+
+func pawnCaptures(pawns bitboard, us Color) bitboard {
+	if us == White {
+		return (pawns&^bbFileA)>>7 | (pawns&^bbFileH)>>9
+	}
+	return (pawns&^bbFileA)<<9 | (pawns&^bbFileH)<<7
+}
+
+type pushGroup struct {
+	moves [8]Move
+	n     uint8
+}
+
+// Each half of a pawn's starting rank has four files. The low four bits
+// of the index select single pushes and the high four select double pushes.
+// Store the moves in ascending origin and then destination order.
+var pushTable [2][2][256]pushGroup
+
+func init() {
+	for side := range pushTable {
+		start, step := A2, Square(8)
+		if side == 1 {
+			start, step = A7, -8
+		}
+		for half := range pushTable[side] {
+			for mask := range pushTable[side][half] {
+				g := &pushTable[side][half][mask]
+				for i := 0; i < 4; i++ {
+					from := start + Square(half*4+i)
+					bit := 8 >> uint(i)
+					if mask&bit == 0 {
+						continue
+					}
+					single := Move{s1: from, s2: from + step}
+					double := Move{s1: from, s2: from + 2*step}
+					canDouble := mask&(bit<<4) != 0
+					if canDouble && step < 0 {
+						g.moves[g.n] = double
+						g.n++
+					}
+					g.moves[g.n] = single
+					g.n++
+					if canDouble && step > 0 {
+						g.moves[g.n] = double
+						g.n++
+					}
+				}
+			}
+		}
+	}
+}
+
+func appendPushes(moves []Move, us Color, pushes, doubles bitboard) []Move {
+	// White's starting rank precedes its advanced pawns. Black's comes last.
+	if us == White {
+		moves = appendRank(moves, &pushTable[0], uint8(pushes>>40), uint8(doubles>>32))
+		for advanced := pushes &^ bbRank3; advanced != 0; {
+			sq := advanced.popSquare()
+			moves = append(moves, Move{s1: sq - 8, s2: sq})
+		}
+		return moves
+	}
+	for advanced := pushes &^ bbRank6; advanced != 0; {
+		sq := advanced.popSquare()
+		moves = append(moves, Move{s1: sq + 8, s2: sq})
+	}
+	return appendRank(moves, &pushTable[1], uint8(pushes>>16), uint8(doubles>>24))
+}
+
+func appendRank(moves []Move, table *[2][256]pushGroup, singles, doubles uint8) []Move {
+	a := &table[0][singles>>4|doubles&0xf0]
+	b := &table[1][singles&0xf|doubles<<4]
+	moves = append(moves, a.moves[:a.n]...)
+	return append(moves, b.moves[:b.n]...)
+}
+
+func safeKingMoves(dest, occupancyWithoutKing bitboard, enemy sidePieces, turn Color, first bool) bitboard {
+	var safe bitboard
+	for dest != 0 {
+		to := dest.popSquare()
+		if !attacked(to, occupancyWithoutKing|bbForSquare(to), enemy, turn) {
+			safe |= bbForSquare(to)
+			if first {
+				break
+			}
+		}
+	}
+	return safe
+}
+
+// All four promotions have the same occupancy. Only the attack of the
+// promoted piece differs. Remove the pawn before checking the line of sight.
+func appendPromotions(moves []Move, from Square, dest, occupied bitboard, king Square, discovered bitboard) []Move {
+	occupied &^= bbForSquare(from)
+	for dest != 0 {
+		to := dest.popSquare()
+		target := bbForSquare(to)
+		var common, rook, bishop, knight uint8
+		if occupied&target != 0 {
+			common = uint8(Capture)
+		}
+		if discovered&target != 0 {
+			common |= uint8(Check)
+		}
+		if king != NoSquare {
+			if between[king][to]&occupied == 0 {
+				if bbRookMoves[king]&target != 0 {
+					rook = uint8(Check)
+				}
+				if bbBishopMoves[king]&target != 0 {
+					bishop = uint8(Check)
+				}
+			}
+			if bbKnightMoves[king]&target != 0 {
+				knight = uint8(Check)
+			}
+		}
+		moves = append(moves,
+			Move{s1: from, s2: to, flags: promotionBits(Queen) | common | rook | bishop},
+			Move{s1: from, s2: to, flags: promotionBits(Rook) | common | rook},
+			Move{s1: from, s2: to, flags: promotionBits(Bishop) | common | bishop},
+			Move{s1: from, s2: to, flags: promotionBits(Knight) | common | knight})
+	}
+	return moves
+}
+
+func (pos *Position) appendSpecial(moves []Move, from Square, dest bitboard, pt PieceType) []Move {
+	for dest != 0 {
+		to := dest.popSquare()
+		m := Move{s1: from, s2: to}
+		if (pos.board.whiteSqs | pos.board.blackSqs).Occupied(to) {
+			m.flags = uint8(Capture)
+		} else if pt == Pawn && to == pos.enPassantSquare {
+			m.flags = uint8(EnPassant)
+		}
+		if pt == Pawn && bbForSquare(to)&(bbRank1|bbRank8) != 0 {
+			// Vacating the pawn's origin may reveal a line to the new piece.
+			for _, promo := range [...]PieceType{Queen, Rook, Bishop, Knight} {
+				promoted := m
+				promoted.flags |= promotionBits(promo)
+				if pos.testMove(&promoted) {
+					moves = append(moves, promoted)
+				}
+			}
+		} else if pos.testMove(&m) {
+			moves = append(moves, m)
+		}
+	}
+	return moves
+}
+
+// testMove handles changes to multiple pieces using the ordinary board update.
+func (pos *Position) testMove(m *Move) bool {
+	b := *pos.board
+	b.update(m, b.Piece(m.s1))
+	next := Position{board: &b, turn: pos.turn}
+	if isInCheck(&next) {
+		return false
+	}
+	next.turn = next.turn.Other()
+	if isInCheck(&next) {
+		m.flags |= uint8(Check)
+	}
+	return true
+}
+
+func (pos *Position) castles(moves []Move) []Move {
+	king := E1
+	rights := pos.rights
+	if pos.turn == Black {
+		king = E8
+		rights >>= 2
+	}
+	occ := (pos.board.whiteSqs | pos.board.blackSqs)
+	if occ&(bbForSquare(king+1)|bbForSquare(king+2)) == 0 &&
+		rights&bitsCastleWhiteKing != 0 &&
+		!squaresAreAttacked(pos, king+1, king+2) {
+		m := Move{s1: king, s2: king + 2, flags: uint8(KingSideCastle)}
+		pos.testMove(&m)
 		moves = append(moves, m)
 	}
-	// white queen side
-	if pos.turn == White && queenSide &&
-		(^pos.board.emptySqs&(bbForSquare(B1)|bbForSquare(C1)|bbForSquare(D1))) == 0 &&
-		!squaresAreAttacked(pos, C1, D1) &&
-		!pos.inCheck {
-		m := &Move{s1: E1, s2: C1}
-		m.addTag(QueenSideCastle)
-		addTags(m, pos)
-		moves = append(moves, m)
-	}
-	// black king side
-	if pos.turn == Black && kingSide &&
-		(^pos.board.emptySqs&(bbForSquare(F8)|bbForSquare(G8))) == 0 &&
-		!squaresAreAttacked(pos, F8, G8) &&
-		!pos.inCheck {
-		m := &Move{s1: E8, s2: G8}
-		m.addTag(KingSideCastle)
-		addTags(m, pos)
-		moves = append(moves, m)
-	}
-	// black queen side
-	if pos.turn == Black && queenSide &&
-		(^pos.board.emptySqs&(bbForSquare(B8)|bbForSquare(C8)|bbForSquare(D8))) == 0 &&
-		!squaresAreAttacked(pos, C8, D8) &&
-		!pos.inCheck {
-		m := &Move{s1: E8, s2: C8}
-		m.addTag(QueenSideCastle)
-		addTags(m, pos)
+	if occ&(bbForSquare(king-1)|bbForSquare(king-2)|bbForSquare(king-3)) == 0 &&
+		rights&bitsCastleWhiteQueen != 0 &&
+		!squaresAreAttacked(pos, king-1, king-2) {
+		m := Move{s1: king, s2: king - 2, flags: uint8(QueenSideCastle)}
+		pos.testMove(&m)
 		moves = append(moves, m)
 	}
 	return moves
 }
 
-func pawnMoves(pos *Position, sq Square) bitboard {
-	bb := bbForSquare(sq)
-	var bbEnPassant bitboard
-	if pos.enPassantSquare != NoSquare {
-		bbEnPassant = bbForSquare(pos.enPassantSquare)
+// Pop each destination once, reusing its bit for both tags.
+func appendTargets(moves []Move, from Square, dest, occupied, check bitboard) []Move {
+	for dest != 0 {
+		to := Square(bits.LeadingZeros64(uint64(dest)))
+		toBB := bbForSquare(to)
+		dest &^= toBB
+		var tags uint8
+		if occupied&toBB != 0 {
+			tags |= uint8(Capture)
+		}
+		if check&toBB != 0 {
+			tags |= uint8(Check)
+		}
+		moves = append(moves, Move{s1: from, s2: to, flags: tags})
 	}
-	if pos.Turn() == White {
-		capRight := ((bb & ^bbFileH & ^bbRank8) >> 9) & (pos.board.blackSqs | bbEnPassant)
-		capLeft := ((bb & ^bbFileA & ^bbRank8) >> 7) & (pos.board.blackSqs | bbEnPassant)
-		upOne := ((bb & ^bbRank8) >> 8) & pos.board.emptySqs
-		upTwo := ((upOne & bbRank3) >> 8) & pos.board.emptySqs
-		return capRight | capLeft | upOne | upTwo
-	}
-	capRight := ((bb & ^bbFileH & ^bbRank1) << 7) & (pos.board.whiteSqs | bbEnPassant)
-	capLeft := ((bb & ^bbFileA & ^bbRank1) << 9) & (pos.board.whiteSqs | bbEnPassant)
-	upOne := ((bb & ^bbRank1) << 8) & pos.board.emptySqs
-	upTwo := ((upOne & bbRank6) << 8) & pos.board.emptySqs
-	return capRight | capLeft | upOne | upTwo
+	return moves
 }
 
 func diaAttack(occupied bitboard, sq Square) bitboard {
@@ -277,8 +496,8 @@ func diaAttack(occupied bitboard, sq Square) bitboard {
 
 func hvAttack(occupied bitboard, sq Square) bitboard {
 	pos := bbForSquare(sq)
-	rankMask := bbRanks[Square(sq).Rank()]
-	fileMask := bbFiles[Square(sq).File()]
+	rankMask := bbRanks[uint8(sq)>>3]
+	fileMask := bbFiles[sq&7]
 	return linearAttack(occupied, pos, rankMask) | linearAttack(occupied, pos, fileMask)
 }
 
@@ -307,9 +526,8 @@ const (
 	bbRank8 bitboard = 255
 )
 
-// TODO make method on Square
 func bbForSquare(sq Square) bitboard {
-	return bbSquares[sq]
+	return bitboard(1<<63) >> (uint(sq) & 63)
 }
 
 var (
@@ -329,12 +547,28 @@ var (
 	bbQueenMoves = [64]bitboard{9205534180971414145, 13826139127340482880, 16100553540994408480, 17237620560088797200, 17806153522019305480, 18090419998706369540, 18232552689433215490, 18303478847064064385, 13871017173176583298, 16194909420462031425, 8133343319517438240, 4102559721436811280, 2087167920257370120, 1079472019650937860, 575624067208594050, 287670746360127809, 11583398706901190788, 5827868887957914690, 12137446670713758241, 6068863523097809168, 3034571949281478664, 1517426162373248132, 722824471891812930, 361411684042608929, 10421541192660455560, 5210911883574396996, 2641485286422881314, 10544115227674579473, 5272058161445620104, 2600000831312176196, 1299860225776030242, 649930110732142865, 9840541934442029200, 4920271519124312136, 2460276499189639204, 1266167048752878738, 9820426766351346249, 4910072647826412836, 2455035776296487442, 1227517888139822345, 9550042029937901728, 4775021017124823120, 2387511058326581416, 1157867469641037908, 614821794359483434, 9530782384287059477, 4765391190004401930, 2382695595002168069, 9404792076610076608, 4702396038313459680, 2315169224285282160, 1157444424410132280, 578862399937640220, 325459994840333070, 9386102034266586375, 4693051017133293059, 9332167099941961855, 4630054752952049855, 2314886638996058335, 1157442771889699055, 578721933553179895, 289501704256556795, 180779649147209725, 9313761861428380670}
 
 	bbKingMoves = [64]bitboard{4665729213955833856, 11592265440851656704, 5796132720425828352, 2898066360212914176, 1449033180106457088, 724516590053228544, 362258295026614272, 144959613005987840, 13853283560024178688, 16186183351374184448, 8093091675687092224, 4046545837843546112, 2023272918921773056, 1011636459460886528, 505818229730443264, 216739030602088448, 54114388906344448, 63227278716305408, 31613639358152704, 15806819679076352, 7903409839538176, 3951704919769088, 1975852459884544, 846636838289408, 211384331665408, 246981557485568, 123490778742784, 61745389371392, 30872694685696, 15436347342848, 7718173671424, 3307175149568, 825720045568, 964771708928, 482385854464, 241192927232, 120596463616, 60298231808, 30149115904, 12918652928, 3225468928, 3768639488, 1884319744, 942159872, 471079936, 235539968, 117769984, 50463488, 12599488, 14721248, 7360624, 3680312, 1840156, 920078, 460039, 197123, 49216, 57504, 28752, 14376, 7188, 3594, 1797, 770}
+)
 
-	bbSquares = [64]bitboard{}
+var (
+	pawnAttacks [Black + 1][64]bitboard
+	between     [64][64]bitboard
 )
 
 func init() {
-	for sq := 0; sq < 64; sq++ {
-		bbSquares[sq] = bitboard(uint64(1) << (uint8(63) - uint8(sq)))
+	for sq := A1; sq <= H8; sq++ {
+		bb := bbForSquare(sq)
+		pawnAttacks[White][sq] = (bb&^bbFileH)>>9 | (bb&^bbFileA)>>7
+		pawnAttacks[Black][sq] = (bb&^bbFileH)<<7 | (bb&^bbFileA)<<9
+		for _, step := range [...]Square{-9, -8, -7, -1, 1, 7, 8, 9} {
+			var path bitboard
+			for to := sq + step; to >= A1 && to <= H8; to += step {
+				df := to.File() - (to - step).File()
+				if df < -1 || df > 1 {
+					break
+				}
+				between[sq][to] = path
+				path |= bbForSquare(to)
+			}
+		}
 	}
 }
