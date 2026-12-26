@@ -25,7 +25,7 @@ var (
 		{m: &Move{s1: C5, s2: D4}, pos: unsafeFEN("8/8/8/2p5/1P1P4/8/8/8 b - - 0 1")},
 		{m: &Move{s1: C5, s2: C4}, pos: unsafeFEN("8/8/8/2p5/1P1P4/8/8/8 b - - 0 1")},
 		{m: &Move{s1: A4, s2: B3}, pos: unsafeFEN("2r3k1/1q1nbppp/r3p3/3pP3/pPpP4/P1Q2N2/2RN1PPP/2R4K b - b3 0 23")},
-		{m: &Move{s1: A2, s2: A1, promo: Queen}, pos: unsafeFEN("8/8/8/8/8/8/p7/8 b - - 0 1")},
+		{m: &Move{s1: A2, s2: A1, flags: promotionBits(Queen)}, pos: unsafeFEN("8/8/8/8/8/8/p7/8 b - - 0 1")},
 		{m: &Move{s1: E7, s2: E6}, pos: unsafeFEN("r2qkbnr/pppnpppp/8/3p4/6b1/1P3NP1/PBPPPP1P/RN1QKB1R b KQkq - 2 4")},
 		// knight moves
 		{m: &Move{s1: E4, s2: F6}, pos: unsafeFEN("8/8/8/3pp3/4N3/8/5B2/8 w - - 0 1")},
@@ -111,7 +111,7 @@ var (
 		{m: &Move{s1: E1, s2: G1}, pos: unsafeFEN("r3k2r/8/8/8/8/8/8/R3K2R w Qkq - 0 1")},
 		{m: &Move{s1: E1, s2: C1}, pos: unsafeFEN("r3k2r/8/8/8/8/8/8/R3K2R w Kkq - 0 1")},
 		// invalid promotion for non-pawn move
-		{m: &Move{s1: B8, s2: D7, promo: Pawn}, pos: unsafeFEN("rn1qkb1r/pp3ppp/2p1pn2/3p4/2PP4/2NQPN2/PP3PPP/R1B1K2R b KQkq - 0 7")},
+		{m: &Move{s1: B8, s2: D7, flags: promotionBits(Pawn)}, pos: unsafeFEN("rn1qkb1r/pp3ppp/2p1pn2/3p4/2PP4/2NQPN2/PP3PPP/R1B1K2R b KQkq - 0 7")},
 		// en passant on doubled pawn file http://en.lichess.org/TnRtrHxf#24
 		{m: &Move{s1: E3, s2: F6}, pos: unsafeFEN("r1b2rk1/pp2b1pp/1qn1p3/3pPp2/1P1P4/P2BPN2/6PP/RN1Q1RK1 w - f6 0 13")},
 		// can't move piece out of pin (even if checking enemy king) http://en.lichess.org/JCRBhXH7#62
@@ -131,17 +131,17 @@ var (
 			postPos: unsafeFEN("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"),
 		},
 		{
-			m:       &Move{s1: E1, s2: G1, tags: KingSideCastle},
+			m:       &Move{s1: E1, s2: G1, flags: uint8(KingSideCastle)},
 			pos:     unsafeFEN("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"),
 			postPos: unsafeFEN("r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1"),
 		},
 		{
-			m:       &Move{s1: A4, s2: B3, tags: EnPassant},
+			m:       &Move{s1: A4, s2: B3, flags: uint8(EnPassant)},
 			pos:     unsafeFEN("2r3k1/1q1nbppp/r3p3/3pP3/pPpP4/P1Q2N2/2RN1PPP/2R4K b - b3 0 23"),
 			postPos: unsafeFEN("2r3k1/1q1nbppp/r3p3/3pP3/11pP4/PpQ2N2/2RN1PPP/2R4K w - - 0 24"),
 		},
 		{
-			m:       &Move{s1: E1, s2: G1, tags: KingSideCastle},
+			m:       &Move{s1: E1, s2: G1, flags: uint8(KingSideCastle)},
 			pos:     unsafeFEN("r2qk2r/pp1n1ppp/2pbpn2/3p4/2PP4/1PNQPN2/P4PPP/R1B1K2R w KQkq - 1 9"),
 			postPos: unsafeFEN("r2qk2r/pp1n1ppp/2pbpn2/3p4/2PP4/1PNQPN2/P4PPP/R1B2RK1 b kq - 2 9"),
 		},
@@ -153,13 +153,13 @@ var (
 		},
 		// half move clock - king side castle
 		{
-			m:       &Move{s1: E1, s2: G1, tags: KingSideCastle},
+			m:       &Move{s1: E1, s2: G1, flags: uint8(KingSideCastle)},
 			pos:     unsafeFEN("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"),
 			postPos: unsafeFEN("r3k2r/8/8/8/8/8/8/R4RK1 b kq - 1 1"),
 		},
 		// half move clock - queen side castle
 		{
-			m:       &Move{s1: E1, s2: C1, tags: QueenSideCastle},
+			m:       &Move{s1: E1, s2: C1, flags: uint8(QueenSideCastle)},
 			pos:     unsafeFEN("r3k2r/ppqn1ppp/2pbpn2/3p4/2PP4/1PNQPN2/P2B1PPP/R3K2R w KQkq - 3 10"),
 			postPos: unsafeFEN("r3k2r/ppqn1ppp/2pbpn2/3p4/2PP4/1PNQPN2/P2B1PPP/2KR3R b kq - 4 10"),
 		},
@@ -171,19 +171,19 @@ var (
 		},
 		// half move clock - pawn capture
 		{
-			m:       &Move{s1: E4, s2: D5, tags: Capture},
+			m:       &Move{s1: E4, s2: D5, flags: uint8(Capture)},
 			pos:     unsafeFEN("r1bqkbnr/ppp1pppp/2n5/3p4/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"),
 			postPos: unsafeFEN("r1bqkbnr/ppp1pppp/2n5/3P4/8/5N2/PPPP1PPP/RNBQKB1R b KQkq - 0 3"),
 		},
 		// half move clock - en passant
 		{
-			m:       &Move{s1: E5, s2: F6, tags: EnPassant},
+			m:       &Move{s1: E5, s2: F6, flags: uint8(EnPassant)},
 			pos:     unsafeFEN("r1bqkbnr/ppp1p1pp/2n5/3pPp2/8/5N2/PPPP1PPP/RNBQKB1R w KQkq f6 0 4"),
 			postPos: unsafeFEN("r1bqkbnr/ppp1p1pp/2n2P2/3p4/8/5N2/PPPP1PPP/RNBQKB1R b KQkq - 0 4"),
 		},
 		// half move clock - piece captured by knight
 		{
-			m:       &Move{s1: C6, s2: D4, tags: Capture},
+			m:       &Move{s1: C6, s2: D4, flags: uint8(Capture)},
 			pos:     unsafeFEN("r1bqkbnr/ppp1p1pp/2n5/3pPp2/3N4/8/PPPP1PPP/RNBQKB1R b KQkq - 1 4"),
 			postPos: unsafeFEN("r1bqkbnr/ppp1p1pp/8/3pPp2/3n4/8/PPPP1PPP/RNBQKB1R w KQkq - 0 5"),
 		},
@@ -228,7 +228,7 @@ func TestPositionUpdates(t *testing.T) {
 			log.Println(mt.pos.String())
 			log.Println(mt.pos.board.Draw())
 			log.Println(mt.pos.ValidMoves())
-			t.Fatalf("expected move %s %v to be valid", mt.m, mt.m.tags)
+			t.Fatalf("expected move %s %v to be valid", mt.m, mt.m.flags)
 		}
 
 		postPos := mt.pos.Update(mt.m)
@@ -331,9 +331,9 @@ func BenchmarkValidMoves(b *testing.B) {
 
 func moveIsValid(pos *Position, m *Move, useTags bool) bool {
 	for _, move := range pos.ValidMoves() {
-		if move.s1 == m.s1 && move.s2 == m.s2 && move.promo == m.promo {
+		if move.s1 == m.s1 && move.s2 == m.s2 && move.Promo() == m.Promo() {
 			if useTags {
-				if m.tags != move.tags {
+				if m.flags != move.flags {
 					return false
 				}
 			}
@@ -341,4 +341,14 @@ func moveIsValid(pos *Position, m *Move, useTags bool) bool {
 		}
 	}
 	return false
+}
+
+func TestPromotionAndTags(t *testing.T) {
+	for _, piece := range []PieceType{Queen, Rook, Bishop, Knight} {
+		m := Move{flags: promotionBits(piece)}
+		m.addTag(Capture | Check)
+		if m.Promo() != piece || !m.HasTag(Capture) || !m.HasTag(Check) || m.HasTag(^(Capture | Check)) {
+			t.Errorf("promotion and tags interfered for %s", piece)
+		}
+	}
 }

@@ -121,19 +121,15 @@ const (
 	BlackPawn
 )
 
-var (
-	allPieces = []Piece{
-		WhiteKing, WhiteQueen, WhiteRook, WhiteBishop, WhiteKnight, WhitePawn,
-		BlackKing, BlackQueen, BlackRook, BlackBishop, BlackKnight, BlackPawn,
-	}
-)
-
 // NewPiece returns the piece matching the PieceType and Color.
 // NoPiece is returned if the PieceType or Color isn't valid.
 func NewPiece(t PieceType, c Color) Piece {
-	for _, p := range allPieces {
-		if p.Color() == c && p.Type() == t {
-			return p
+	if t >= King && t <= Pawn {
+		switch c {
+		case White:
+			return Piece(t)
+		case Black:
+			return Piece(t) + BlackKing - WhiteKing
 		}
 	}
 	return NoPiece
@@ -141,29 +137,21 @@ func NewPiece(t PieceType, c Color) Piece {
 
 // Type returns the type of the piece.
 func (p Piece) Type() PieceType {
-	switch p {
-	case WhiteKing, BlackKing:
-		return King
-	case WhiteQueen, BlackQueen:
-		return Queen
-	case WhiteRook, BlackRook:
-		return Rook
-	case WhiteBishop, BlackBishop:
-		return Bishop
-	case WhiteKnight, BlackKnight:
-		return Knight
-	case WhitePawn, BlackPawn:
-		return Pawn
+	if p >= BlackKing && p <= BlackPawn {
+		return PieceType(p - BlackKing + WhiteKing)
+	}
+	if p >= WhiteKing && p <= WhitePawn {
+		return PieceType(p)
 	}
 	return NoPieceType
 }
 
 // Color returns the color of the piece.
 func (p Piece) Color() Color {
-	switch p {
-	case WhiteKing, WhiteQueen, WhiteRook, WhiteBishop, WhiteKnight, WhitePawn:
+	if p >= WhiteKing && p <= WhitePawn {
 		return White
-	case BlackKing, BlackQueen, BlackRook, BlackBishop, BlackKnight, BlackPawn:
+	}
+	if p >= BlackKing && p <= BlackPawn {
 		return Black
 	}
 	return NoColor
@@ -177,12 +165,3 @@ func (p Piece) String() string {
 var (
 	pieceUnicodes = []string{" ", "♔", "♕", "♖", "♗", "♘", "♙", "♚", "♛", "♜", "♝", "♞", "♟"}
 )
-
-func (p Piece) getFENChar() string {
-	for key, piece := range fenPieceMap {
-		if piece == p {
-			return key
-		}
-	}
-	return ""
-}

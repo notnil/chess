@@ -1,11 +1,10 @@
 package chess
 
 import (
-	"bytes"
 	"crypto/md5"
 	"encoding/binary"
 	"errors"
-	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -25,14 +24,14 @@ type CastleRights string
 // CanCastle returns true if the given color and side combination
 // can castle, otherwise returns false.
 func (cr CastleRights) CanCastle(c Color, side Side) bool {
-	char := "k"
+	char := byte('k')
 	if side == QueenSide {
-		char = "q"
+		char = 'q'
 	}
 	if c == White {
-		char = strings.ToUpper(char)
+		char -= 'a' - 'A'
 	}
-	return strings.Contains(string(cr), char)
+	return strings.IndexByte(string(cr), char) >= 0
 }
 
 // String implements the fmt.Stringer interface and returns
@@ -45,13 +44,14 @@ func (cr CastleRights) String() string {
 // to its outcome.  Position is translatable to FEN notation.
 type Position struct {
 	board           *Board
+	extra           *extendedFEN
+	validMoves      []Move
+	halfMoves       uint16
+	fullMoves       uint16
+	rights          uint8
 	turn            Color
-	castleRights    CastleRights
 	enPassantSquare Square
-	halfMoveClock   int
-	moveCount       int
 	inCheck         bool
-	validMoves      []*Move
 }
 
 const (
@@ -61,8 +61,19 @@ const (
 // StartingPosition returns the starting position
 // rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1
 func StartingPosition() *Position {
-	pos, _ := decodeFEN(startFEN)
-	return pos
+	cp := new(positionWithBoard)
+	cp.board = *initialPosition.board
+	cp.position = *initialPosition
+	cp.position.board = &cp.board
+	return &cp.position
+}
+
+var initialPosition, _ = decodeFEN(startFEN)
+
+// Allocate the new position and its independent board together.
+type positionWithBoard struct {
+	position Position
+	board    Board
 }
 
 // Update returns a new position resulting from the given move.
@@ -70,44 +81,110 @@ func StartingPosition() *Position {
 // Game's Move method.  This method is more performant for bots that
 // rely on the ValidMoves because it skips redundant validation.
 func (pos *Position) Update(m *Move) *Position {
-	moveCount := pos.moveCount
+	child := new(positionWithBoard)
+	child.board = *pos.board
+	next := &child.position
+	b := &child.board
+	next.board = b
+	from, to := bbForSquare(m.s1), bbForSquare(m.s2)
+	p := b.Piece(m.s1)
+	next.rights = pos.rights &^ (rookRights[m.s1] | rookRights[m.s2] | kingRights[p])
+	next.enPassantSquare = NoSquare
+	half, full := int(pos.halfMoves), int(pos.fullMoves)
+	if pos.extra != nil {
+		half, full = pos.extra.half, pos.extra.full
+	}
 	if pos.turn == Black {
-		moveCount++
+		full++
 	}
-	ncr := pos.updateCastleRights(m)
-	p := pos.board.Piece(m.s1)
-	halfMove := pos.halfMoveClock
-	if p.Type() == Pawn || m.HasTag(Capture) {
-		halfMove = 0
+	pt := p.Type()
+	if pt == Pawn {
+		next.enPassantSquare = pos.updateEnPassantSquare(from, to, m.s2)
+		half = 0
+	} else if m.HasTag(Capture) {
+		half = 0
 	} else {
-		halfMove++
+		half++
 	}
-	b := pos.board.copy()
-	b.update(m)
-	return &Position{
-		board:           b,
-		turn:            pos.turn.Other(),
-		castleRights:    ncr,
-		enPassantSquare: pos.updateEnPassantSquare(m),
-		halfMoveClock:   halfMove,
-		moveCount:       moveCount,
-		inCheck:         m.HasTag(Check),
+	next.halfMoves, next.fullMoves = uint16(half), uint16(full)
+	if pos.extra != nil || uint(half|full) > 65535 {
+		next.updateExtra(pos, half, full)
 	}
+	// Most moves only change two masks. Check occupancy directly because
+	// Update also accepts unvalidated moves without the Capture tag.
+	if (b.whiteSqs|b.blackSqs)&to == 0 && b.overlapping == nil &&
+		pt > King && m.flags&^uint8(Check|Capture) == 0 {
+		change := from | to
+		b.pieces[pt-1] ^= change
+		if p <= WhitePawn {
+			b.whiteSqs ^= change
+		} else {
+			b.blackSqs ^= change
+		}
+	} else {
+		b.update(m, p)
+	}
+	next.turn = pos.turn.Other()
+	next.inCheck = m.HasTag(Check)
+	return next
 }
 
 // ValidMoves returns a list of valid moves for the position.
 func (pos *Position) ValidMoves() []*Move {
-	if pos.validMoves != nil {
-		return append([]*Move(nil), pos.validMoves...)
+	moves := pos.validMoves
+	var result []*Move
+	if moves == nil {
+		var tmp [80]Move
+		legal, _ := pos.generate(tmp[:0], false)
+		if len(legal) == 0 {
+			pos.validMoves = []Move{}
+			return nil
+		}
+		// Only the first caller gets the pointer array adjacent to the
+		// moves. The cache never reads that array after publishing it.
+		n := len(legal)
+		moves, result = allocateMoves(n)
+		moves = moves[:n:n]
+		copy(moves, legal)
+		pos.validMoves = moves
+	} else {
+		if len(moves) == 0 {
+			return nil
+		}
+		result = make([]*Move, len(moves))
 	}
-	pos.validMoves = engine{}.CalcMoves(pos, false)
-	return append([]*Move(nil), pos.validMoves...)
+	result = result[:len(moves):len(moves)]
+	for i := range moves {
+		result[i] = &moves[i]
+	}
+	return result
+}
+
+// Internal users need the move values alone, without the public pointer slice.
+func (pos *Position) moves() []Move {
+	if pos.validMoves == nil {
+		var buf [64]Move
+		legal, _ := pos.generate(buf[:0], false)
+		pos.validMoves = append([]Move{}, legal...)
+	}
+	return pos.validMoves
 }
 
 // Status returns the position's status as one of the outcome methods.
 // Possible returns values include Checkmate, Stalemate, and NoMethod.
 func (pos *Position) Status() Method {
-	return engine{}.Status(pos)
+	if pos.validMoves == nil {
+		var buf [12]Move
+		if _, ok := pos.generate(buf[:0], true); ok {
+			return NoMethod
+		}
+	} else if len(pos.validMoves) != 0 {
+		return NoMethod
+	}
+	if pos.inCheck {
+		return Checkmate
+	}
+	return Stalemate
 }
 
 // Board returns the position's board.
@@ -122,7 +199,10 @@ func (pos *Position) Turn() Color {
 
 // HalfMoveClock returns the half-move clock (50-rule).
 func (pos *Position) HalfMoveClock() int {
-	return pos.halfMoveClock
+	if pos.extra != nil {
+		return pos.extra.half
+	}
+	return int(pos.halfMoves)
 }
 
 // EnPassantSquare returns the en-passant square.
@@ -132,67 +212,65 @@ func (pos *Position) EnPassantSquare() Square {
 
 // CastleRights returns the castling rights of the position.
 func (pos *Position) CastleRights() CastleRights {
-	return pos.castleRights
+	if pos.extra != nil {
+		return pos.extra.rights
+	}
+	if pos.board == nil {
+		return ""
+	}
+	return castleRightsByBits[pos.rights]
 }
 
 // String implements the fmt.Stringer interface and returns a
 // string with the FEN format: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1
 func (pos *Position) String() string {
-	b := pos.board.String()
-	t := pos.turn.String()
-	c := pos.castleRights.String()
-	sq := "-"
-	if pos.enPassantSquare != NoSquare {
-		sq = pos.enPassantSquare.String()
+	return pos.fen(pos.enPassantSquare)
+}
+
+func (pos *Position) fen(ep Square) string {
+	var s strings.Builder
+	s.Grow(96)
+	pos.board.writeFEN(&s)
+	s.WriteByte(' ')
+	s.WriteString(pos.turn.String())
+	s.WriteByte(' ')
+	s.WriteString(string(pos.CastleRights()))
+	s.WriteByte(' ')
+	if ep == NoSquare {
+		s.WriteByte('-')
+	} else {
+		s.WriteString(ep.String())
 	}
-	return fmt.Sprintf("%s %s %s %s %d %d", b, t, c, sq, pos.halfMoveClock, pos.moveCount)
+	s.WriteByte(' ')
+	s.WriteString(strconv.Itoa(pos.HalfMoveClock()))
+	s.WriteByte(' ')
+	s.WriteString(strconv.Itoa(pos.fullMoveCount()))
+	return s.String()
 }
 
 // XFENString() is similar to String() except that it returns a string with
 // the X-FEN format
 func (pos *Position) XFENString() string {
-	b := pos.board.String()
-	t := pos.turn.String()
-	c := pos.castleRights.String()
-	sq := "-"
-	if pos.enPassantSquare != NoSquare {
-		// Check if there is a pawn in a position to capture en passant
-		var rank Rank
+	ep := pos.enPassantSquare
+	if ep != NoSquare {
+		rank := Rank4
 		if pos.turn == White {
 			rank = Rank5
-		} else {
-			rank = Rank4
 		}
-		// The en passant target square will always be on the rank opposite the current turn's pawns
-		file := pos.enPassantSquare.File()
-		potentialPawnFiles := []File{file - 1, file + 1} // Pawns that could capture en passant will be on an adjacent file
-
-		for _, f := range potentialPawnFiles {
-			if f < FileA || f > FileH { // Ensure file is within bounds
-				continue
-			}
-
-			potentialPawnSquare := NewSquare(f, rank)
-			potentialPawn := pos.board.Piece(potentialPawnSquare)
-			if potentialPawn == NoPiece {
-				continue
-			}
-			if potentialPawn.Type() != Pawn {
-				continue
-			}
-			if potentialPawn.Color() == pos.turn {
-				sq = pos.enPassantSquare.String()
-				break
-			}
+		files := bbFiles[ep.File()]
+		adjacent := (files&^bbFileA)<<1 | (files&^bbFileH)>>1
+		if pos.board.side(pos.turn).pieces(Pawn)&adjacent&bbRanks[rank] == 0 {
+			ep = NoSquare
 		}
 	}
-	return fmt.Sprintf("%s %s %s %s %d %d", b, t, c, sq, pos.halfMoveClock, pos.moveCount)
+	return pos.fen(ep)
 }
 
 // Hash returns a unique hash of the position
 func (pos *Position) Hash() [16]byte {
-	b, _ := pos.MarshalBinary()
-	return md5.Sum(b)
+	var data [positionBytes]byte
+	pos.putBinary(data[:])
+	return md5.Sum(data[:])
 }
 
 // MarshalText implements the encoding.TextMarshaler interface and
@@ -208,13 +286,8 @@ func (pos *Position) UnmarshalText(text []byte) error {
 	if err != nil {
 		return err
 	}
-	pos.board = cp.board
-	pos.castleRights = cp.castleRights
-	pos.turn = cp.turn
-	pos.enPassantSquare = cp.enPassantSquare
-	pos.halfMoveClock = cp.halfMoveClock
-	pos.moveCount = cp.moveCount
-	pos.inCheck = isInCheck(cp)
+	*pos = *cp
+	pos.inCheck = isInCheck(pos)
 	return nil
 }
 
@@ -229,90 +302,46 @@ const (
 
 // MarshalBinary implements the encoding.BinaryMarshaler interface
 func (pos *Position) MarshalBinary() (data []byte, err error) {
-	boardBytes, err := pos.board.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	buf := bytes.NewBuffer(boardBytes)
-	if err := binary.Write(buf, binary.BigEndian, uint8(pos.halfMoveClock)); err != nil {
-		return nil, err
-	}
-	if err := binary.Write(buf, binary.BigEndian, uint16(pos.moveCount)); err != nil {
-		return nil, err
-	}
-	if err := binary.Write(buf, binary.BigEndian, pos.enPassantSquare); err != nil {
-		return nil, err
-	}
-	var b uint8
-	if pos.castleRights.CanCastle(White, KingSide) {
-		b = b | bitsCastleWhiteKing
-	}
-	if pos.castleRights.CanCastle(White, QueenSide) {
-		b = b | bitsCastleWhiteQueen
-	}
-	if pos.castleRights.CanCastle(Black, KingSide) {
-		b = b | bitsCastleBlackKing
-	}
-	if pos.castleRights.CanCastle(Black, QueenSide) {
-		b = b | bitsCastleBlackQueen
-	}
+	data = make([]byte, positionBytes)
+	pos.putBinary(data)
+	return data, nil
+}
+
+const positionBytes = boardBytes + 5
+
+func (pos *Position) putBinary(data []byte) {
+	pos.board.putBinary(data)
+	data[96] = byte(pos.halfMoves)
+	binary.BigEndian.PutUint16(data[97:99], pos.fullMoves)
+	data[99] = byte(pos.enPassantSquare)
+	b := pos.rights
 	if pos.turn == Black {
-		b = b | bitsTurn
+		b |= bitsTurn
 	}
 	if pos.enPassantSquare != NoSquare {
-		b = b | bitsHasEnPassant
+		b |= bitsHasEnPassant
 	}
-	if err := binary.Write(buf, binary.BigEndian, b); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), err
+	data[100] = b
 }
 
 // UnmarshalBinary implements the encoding.BinaryMarshaler interface
 func (pos *Position) UnmarshalBinary(data []byte) error {
-	if len(data) != 101 {
+	if len(data) != positionBytes {
 		return errors.New("chess: position binary data should consist of 101 bytes")
 	}
 	board := &Board{}
-	if err := board.UnmarshalBinary(data[:96]); err != nil {
+	if err := board.UnmarshalBinary(data[:boardBytes]); err != nil {
 		return err
 	}
 	pos.board = board
-	buf := bytes.NewBuffer(data[96:])
-	halfMove := uint8(pos.halfMoveClock)
-	if err := binary.Read(buf, binary.BigEndian, &halfMove); err != nil {
-		return err
-	}
-	pos.halfMoveClock = int(halfMove)
-	moveCount := uint16(pos.moveCount)
-	if err := binary.Read(buf, binary.BigEndian, &moveCount); err != nil {
-		return err
-	}
-	pos.moveCount = int(moveCount)
-	if err := binary.Read(buf, binary.BigEndian, &pos.enPassantSquare); err != nil {
-		return err
-	}
-	var b uint8
-	if err := binary.Read(buf, binary.BigEndian, &b); err != nil {
-		return err
-	}
-	pos.castleRights = ""
+	pos.validMoves = nil
+	pos.halfMoves = uint16(data[96])
+	pos.fullMoves = binary.BigEndian.Uint16(data[97:99])
+	pos.enPassantSquare = Square(data[99])
+	b := data[100]
+	pos.rights = b & 15
+	pos.extra = nil
 	pos.turn = White
-	if b&bitsCastleWhiteKing != 0 {
-		pos.castleRights += "K"
-	}
-	if b&bitsCastleWhiteQueen != 0 {
-		pos.castleRights += "Q"
-	}
-	if b&bitsCastleBlackKing != 0 {
-		pos.castleRights += "k"
-	}
-	if b&bitsCastleBlackQueen != 0 {
-		pos.castleRights += "q"
-	}
-	if pos.castleRights == "" {
-		pos.castleRights = "-"
-	}
 	if b&bitsTurn != 0 {
 		pos.turn = Black
 	}
@@ -323,59 +352,87 @@ func (pos *Position) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-func (pos *Position) copy() *Position {
-	return &Position{
-		board:           pos.board.copy(),
-		turn:            pos.turn,
-		castleRights:    pos.castleRights,
-		enPassantSquare: pos.enPassantSquare,
-		halfMoveClock:   pos.halfMoveClock,
-		moveCount:       pos.moveCount,
-		inCheck:         pos.inCheck,
-	}
+// Indexed by the four low bits in the binary position format.
+var castleRightsByBits = [...]CastleRights{
+	"-", "K", "Q", "KQ", "k", "Kk", "Qk", "KQk",
+	"q", "Kq", "Qq", "KQq", "kq", "Kkq", "Qkq", "KQkq",
 }
 
-func (pos *Position) updateCastleRights(m *Move) CastleRights {
-	cr := string(pos.castleRights)
-	p := pos.board.Piece(m.s1)
-	if p == WhiteKing || m.s1 == H1 || m.s2 == H1 {
-		cr = strings.Replace(cr, "K", "", -1)
+func (cr CastleRights) bits() uint8 {
+	var mask uint8
+	for i := 0; i < len(cr); i++ {
+		switch cr[i] {
+		case 'K':
+			mask |= bitsCastleWhiteKing
+		case 'Q':
+			mask |= bitsCastleWhiteQueen
+		case 'k':
+			mask |= bitsCastleBlackKing
+		case 'q':
+			mask |= bitsCastleBlackQueen
+		}
 	}
-	if p == WhiteKing || m.s1 == A1 || m.s2 == A1 {
-		cr = strings.Replace(cr, "Q", "", -1)
+	return mask
+}
+
+var rookRights = [64]uint8{
+	H1: bitsCastleWhiteKing, A1: bitsCastleWhiteQueen,
+	H8: bitsCastleBlackKing, A8: bitsCastleBlackQueen,
+}
+
+var kingRights = [BlackPawn + 1]uint8{
+	WhiteKing: bitsCastleWhiteKing | bitsCastleWhiteQueen,
+	BlackKing: bitsCastleBlackKing | bitsCastleBlackQueen,
+}
+
+// Preserve unusually large FEN counters and noncanonical castling order
+// without reserving full-width counters and a string in every node.
+type extendedFEN struct {
+	half, full int
+	rights     CastleRights
+}
+
+func (pos *Position) fullMoveCount() int {
+	if pos.extra != nil {
+		return pos.extra.full
 	}
-	if p == BlackKing || m.s1 == H8 || m.s2 == H8 {
-		cr = strings.Replace(cr, "k", "", -1)
-	}
-	if p == BlackKing || m.s1 == A8 || m.s2 == A8 {
-		cr = strings.Replace(cr, "q", "", -1)
+	return int(pos.fullMoves)
+}
+
+func (pos *Position) updateExtra(parent *Position, half, full int) {
+	cr := parent.CastleRights()
+	if pos.rights != parent.rights {
+		for i, c := range "KQkq" {
+			if pos.rights&(1<<uint(i)) == 0 {
+				cr = CastleRights(strings.ReplaceAll(string(cr), string(c), ""))
+			}
+		}
 	}
 	if cr == "" {
 		cr = "-"
 	}
-	return CastleRights(cr)
+	if cr != castleRightsByBits[pos.rights] || int(pos.halfMoves) != half || int(pos.fullMoves) != full {
+		pos.extra = &extendedFEN{half, full, cr}
+	}
 }
 
-func (pos *Position) updateEnPassantSquare(m *Move) Square {
-	p := pos.board.Piece(m.s1)
-	if p.Type() != Pawn {
-		return NoSquare
+func (pos *Position) updateEnPassantSquare(from, to bitboard, dest Square) Square {
+	if pos.turn == White && from&bbRank2 != 0 && to&bbRank4 != 0 {
+		return dest - 8
 	}
-	if pos.turn == White &&
-		(bbForSquare(m.s1)&bbRank2) != 0 &&
-		(bbForSquare(m.s2)&bbRank4) != 0 {
-		return Square(m.s2 - 8)
-	} else if pos.turn == Black &&
-		(bbForSquare(m.s1)&bbRank7) != 0 &&
-		(bbForSquare(m.s2)&bbRank5) != 0 {
-		return Square(m.s2 + 8)
+	if pos.turn == Black && from&bbRank7 != 0 && to&bbRank5 != 0 {
+		return dest + 8
 	}
 	return NoSquare
 }
 
 func (pos *Position) samePosition(pos2 *Position) bool {
-	return pos.board.String() == pos2.board.String() &&
+	return pos.board.pieces == pos2.board.pieces &&
+		pos.board.whiteSqs == pos2.board.whiteSqs &&
+		pos.board.blackSqs == pos2.board.blackSqs &&
+		(pos.board.overlapping == pos2.board.overlapping ||
+			(pos.board.overlapping != nil && pos2.board.overlapping != nil && *pos.board.overlapping == *pos2.board.overlapping)) &&
 		pos.turn == pos2.turn &&
-		pos.castleRights.String() == pos2.castleRights.String() &&
+		pos.CastleRights() == pos2.CastleRights() &&
 		pos.enPassantSquare == pos2.enPassantSquare
 }

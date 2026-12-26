@@ -5,14 +5,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v2
-      
       - uses: actions/setup-go@v2
         with:
           go-version: 1.17
-      - run: wget https://stockfishchess.org/files/stockfish_14.1_linux_x64.zip
-      - run: unzip stockfish_14.1_linux_x64.zip
-      - run: ln stockfish_14.1_linux_x64/stockfish_14.1_linux_x64 stockfish
-      - run: chmod u+x stockfish
+      - name: Install Stockfish for UCI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends stockfish
+          ln -s /usr/games/stockfish ./stockfish
+          ./stockfish compiler
       - run: go build -v ./...
       - run: go test -v -bench=. ./...
-      

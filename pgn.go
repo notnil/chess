@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -37,8 +38,6 @@ const (
 // a game or EOF was reached.  Running scan populates
 // data for Next() and Err().
 func (s *Scanner) Scan() bool {
-	moveListRe := regexp.MustCompile(`^\d+\.`)
-
 	if s.err == io.EOF {
 		return false
 	}
@@ -171,17 +170,22 @@ func decodePGN(pgn string) (*Game, error) {
 	gameFuncs = append(gameFuncs, TagPairs(tagPairs))
 	g := NewGame(gameFuncs...)
 	g.ignoreAutomaticDraws = true
+	if n := len(moveComments); n > 0 {
+		g.moves = make([]*Move, 0, n)
+		g.comments = make([][]string, 0, n)
+		g.positions = make([]*Position, 1, n+1)
+		g.positions[0] = g.pos
+	}
 	decoder := multiDecoder([]Decoder{AlgebraicNotation{}, LongAlgebraicNotation{}, UCINotation{}})
 	for _, move := range moveComments {
 		m, err := decoder.Decode(g.Position(), move.MoveStr)
 		if err != nil {
-			return nil, fmt.Errorf("chess: pgn decode error %s on move %d", err.Error(), g.Position().moveCount)
+			return nil, fmt.Errorf("chess: pgn decode error %s on move %d", err.Error(), g.Position().fullMoveCount())
 		}
 		if err := g.Move(m); err != nil {
-			return nil, fmt.Errorf("chess: pgn invalid move error %s on move %d", err.Error(), g.Position().moveCount)
+			return nil, fmt.Errorf("chess: pgn invalid move error %s on move %d", err.Error(), g.Position().fullMoveCount())
 		}
-		g.comments = g.comments[:len(g.comments)-1]
-		g.comments = append(g.comments, move.Comments)
+		g.comments[len(g.comments)-1] = move.Comments
 	}
 	g.outcome = outcome
 
@@ -189,45 +193,50 @@ func decodePGN(pgn string) (*Game, error) {
 }
 
 func encodePGN(g *Game) string {
-	s := ""
+	var s strings.Builder
+	s.Grow(len(g.tagPairs)*32 + len(g.moves)*8 + 4)
 	for _, tag := range g.tagPairs {
-		s += fmt.Sprintf("[%s \"%s\"]\n", tag.Key, tag.Value)
+		s.WriteByte('[')
+		s.WriteString(tag.Key)
+		s.WriteString(" \"")
+		s.WriteString(tag.Value)
+		s.WriteString("\"]\n")
 	}
-	s += "\n"
+	s.WriteByte('\n')
 	for i, move := range g.moves {
-		pos := g.positions[i]
-		txt := g.notation.Encode(pos, move)
+		txt := g.notation.Encode(g.positions[i], move)
 		if i%2 == 0 {
-			s += fmt.Sprintf("%d. %s", (i/2)+1, txt)
+			s.WriteString(strconv.Itoa(i/2 + 1))
+			s.WriteString(". ")
+			s.WriteString(txt)
 		} else {
-			s += fmt.Sprintf(" %s ", txt)
+			s.WriteByte(' ')
+			s.WriteString(txt)
+			s.WriteByte(' ')
 		}
 		if len(g.comments) > i {
 			for _, c := range g.comments[i] {
-				s += " { " + c + " } "
+				s.WriteString(" { ")
+				s.WriteString(c)
+				s.WriteString(" } ")
 			}
 		}
 	}
-	s += " " + string(g.outcome)
-	return s
+	s.WriteByte(' ')
+	s.WriteString(string(g.outcome))
+	return s.String()
 }
 
 var (
+	moveListRe   = regexp.MustCompile(`^\d+\.`)
 	tagPairRegex = regexp.MustCompile(`\[(.*)\s\"(.*)\"\]`)
 )
 
 func getTagPairs(pgn string) []*TagPair {
-	tagPairs := []*TagPair{}
-	matches := tagPairRegex.FindAllString(pgn, -1)
-	for _, m := range matches {
-		results := tagPairRegex.FindStringSubmatch(m)
-		if len(results) == 3 {
-			pair := &TagPair{
-				Key:   results[1],
-				Value: results[2],
-			}
-			tagPairs = append(tagPairs, pair)
-		}
+	matches := tagPairRegex.FindAllStringSubmatch(pgn, -1)
+	tagPairs := make([]*TagPair, len(matches))
+	for i, m := range matches {
+		tagPairs[i] = &TagPair{Key: m[1], Value: m[2]}
 	}
 	return tagPairs
 }
@@ -241,6 +250,58 @@ var moveListTokenRe = regexp.MustCompile(`(?:\d+\.)|(O-O(?:-O)?|\w*[abcdefgh][12
 
 func moveListWithComments(pgn string) ([]moveWithComment, Outcome, error) {
 	pgn = stripTagPairs(pgn)
+	if !strings.ContainsAny(pgn, "{}()") {
+		if moves, outcome, ok := plainMoves(pgn); ok {
+			return moves, outcome, nil
+		}
+	}
+	return parseMoveText(pgn)
+}
+
+// plainMoves handles whitespace-separated main lines. Fall back to the full
+// tokenizer for annotations, attached move numbers and less common syntax.
+func plainMoves(pgn string) ([]moveWithComment, Outcome, bool) {
+	fields := strings.Fields(pgn)
+	moves := make([]moveWithComment, 0, len(fields))
+	for _, token := range fields {
+		switch token {
+		case "*", "1-0", "0-1", "1/2-1/2":
+			return moves, Outcome(token), true
+		case "O-O", "O-O-O":
+		default:
+			if strings.HasSuffix(token, ".") && len(token) > 1 {
+				for i := 0; i < len(token)-1; i++ {
+					if token[i] < '0' || token[i] > '9' {
+						return nil, "", false
+					}
+				}
+				continue
+			}
+			// The general tokenizer accepts a word ending in a square
+			// followed by an optional check or mate suffix.
+			end := len(token)
+			if token[end-1] == '+' || token[end-1] == '#' {
+				end--
+			}
+			if end < 2 {
+				return nil, "", false
+			}
+			if _, ok := parseSquare(token[end-2 : end]); !ok {
+				return nil, "", false
+			}
+			for i := 0; i < end-2; i++ {
+				c := token[i]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+					return nil, "", false
+				}
+			}
+		}
+		moves = append(moves, moveWithComment{MoveStr: token})
+	}
+	return moves, "", true
+}
+
+func parseMoveText(pgn string) ([]moveWithComment, Outcome, error) {
 	var outcome Outcome
 	moves := []moveWithComment{}
 	// moveListTokenRe doesn't work w/ nested variations
