@@ -286,6 +286,9 @@ func (CmdGo) ProcessResponse(e *Engine) error {
 			if len(parts) <= 1 {
 				return errors.New("best move not found " + text)
 			}
+			if parts[1] == "(none)" {
+				break
+			}
 			bestMove, err := chess.UCINotation{}.Decode(nil, parts[1])
 			if err != nil {
 				return err
